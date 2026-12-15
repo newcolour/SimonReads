@@ -253,6 +253,7 @@ export default function SummaryWindow() {
 
     const readWithCloudTTS = async (text: string) => {
         const settings = summaryData?.settings;
+        const provider = settings?.ttsProvider || 'free';
         const language = getLanguageConfig(
             settings?.summaryLanguage || settings?.readAloudLanguage
         ).code;
@@ -262,6 +263,12 @@ export default function SummaryWindow() {
             text,
             language,
             playbackRate,
+            ttsProvider: provider,
+            voice: settings?.edgeVoice,
+            edgeVoiceGender: settings?.edgeVoiceGender,
+            edgePitch: settings?.edgePitch,
+            edgeRate: settings?.edgeRate,
+            useSystemVoice: provider === 'system',
             onEnd: () => {
                 setIsReadingAloud(false);
                 isReadingAloudRef.current = false;

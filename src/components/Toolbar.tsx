@@ -1,13 +1,14 @@
-import { Settings, RefreshCw, X, Download, Newspaper, Trash2, BarChart3, Activity, Sparkles, BookOpen, Gauge } from 'lucide-react';
+import { Settings, RefreshCw, X, Download, Newspaper, Trash2, BarChart3, Activity, Sparkles, BookOpen, Gauge, Volume2, Square } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { AppSettings, Feed, Article } from '../types';
+import { AppSettings, Feed, Article, EdgeVoiceInfo } from '../types';
 import { exportToOPML, exportToJSON, downloadFile } from '../exportService';
 import { downloadArticlesAsEpub } from '../services/epubService';
 import PersonalitySelector from './PersonalitySelector';
 import { safeFetch } from '../utils/fetchUtils';
 import { applyFontSettings } from '../utils/fontUtils';
-import { SUPPORTED_LANGUAGES, getLanguageConfig } from '../utils/languageUtils';
+import { SUPPORTED_LANGUAGES, getLanguageConfig, EDGE_VOICE_PREVIEW_SAMPLES, resolveEdgeVoice } from '../utils/languageUtils';
+import { TTSService } from '../services/ttsService';
 import './Toolbar.css';
 
 import HelpSection from './HelpSection';
@@ -75,8 +76,32 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
     const [newsreelClaudeModels, setNewsreelClaudeModels] = useState<string[]>([]);
     const [newsreelOllamaModels, setNewsreelOllamaModels] = useState<string[]>([]);
     const [isLoadingNewsreelModels, setIsLoadingNewsreelModels] = useState(false);
+    const [edgeVoices, setEdgeVoices] = useState<EdgeVoiceInfo[]>([]);
+    const [isLoadingEdgeVoices, setIsLoadingEdgeVoices] = useState(false);
+    const [isPreviewingVoice, setIsPreviewingVoice] = useState(false);
     const [showReadingStats, setShowReadingStats] = useState(false);
     const [showFeedHealth, setShowFeedHealth] = useState(false);
+
+    useEffect(() => {
+        if (!showSettings || tempSettings.ttsProvider !== 'edge' || edgeVoices.length > 0 || isLoadingEdgeVoices) {
+            return;
+        }
+        let cancelled = false;
+        setIsLoadingEdgeVoices(true);
+        TTSService.getEdgeVoices()
+            .then((voices) => {
+                if (!cancelled) setEdgeVoices(voices);
+            })
+            .catch((err) => {
+                console.warn('Failed to load Edge voices:', err);
+            })
+            .finally(() => {
+                if (!cancelled) setIsLoadingEdgeVoices(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [showSettings, tempSettings.ttsProvider, edgeVoices.length, isLoadingEdgeVoices]);
 
     // Expose the openSettings function to parent
     const openSettings = () => {
@@ -94,15 +119,63 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
 
     const handleHarmonizedLanguageChange = (langOrCode: string) => {
         const cfg = getLanguageConfig(langOrCode);
-        setTempSettings(prev => ({
-            ...prev,
-            summaryLanguage: cfg.name,
-            podcastLanguage: cfg.name,
-            readAloudLanguage: cfg.code,
-        }));
+        setTempSettings(prev => {
+            const currentVoice = prev.edgeVoice;
+            const shouldResetVoice = Boolean(
+                currentVoice &&
+                currentVoice !== 'auto' &&
+                !currentVoice.includes('Multilingual') &&
+                currentVoice.split('-')[0].toLowerCase() !== cfg.code.toLowerCase()
+            );
+            return {
+                ...prev,
+                summaryLanguage: cfg.name,
+                podcastLanguage: cfg.name,
+                readAloudLanguage: cfg.code,
+                edgeVoice: shouldResetVoice ? 'auto' : currentVoice,
+            };
+        });
+    };
+
+    const handlePreviewEdgeVoice = async () => {
+        if (isPreviewingVoice) {
+            await TTSService.stopCurrent();
+            setIsPreviewingVoice(false);
+            return;
+        }
+        const activeLang = getLanguageConfig(
+            tempSettings.readAloudLanguage || tempSettings.podcastLanguage || tempSettings.summaryLanguage
+        );
+        const sampleText = EDGE_VOICE_PREVIEW_SAMPLES[activeLang.code] || EDGE_VOICE_PREVIEW_SAMPLES.en;
+        const resolvedVoice = resolveEdgeVoice(
+            activeLang.code,
+            tempSettings.edgeVoice,
+            tempSettings.edgeVoiceGender
+        );
+        setIsPreviewingVoice(true);
+        try {
+            await TTSService.speak({
+                text: sampleText,
+                language: activeLang.code,
+                ttsProvider: 'edge',
+                voice: resolvedVoice,
+                edgeVoiceGender: tempSettings.edgeVoiceGender,
+                edgePitch: resolvedVoice.includes('Multilingual') ? '+0Hz' : (tempSettings.edgePitch || '+0Hz'),
+                edgeRate: tempSettings.edgeRate ?? 1.0,
+                onEnd: () => setIsPreviewingVoice(false),
+                onError: () => setIsPreviewingVoice(false),
+            });
+        } catch (err) {
+            console.warn('Edge voice preview failed:', err);
+            setIsPreviewingVoice(false);
+        }
     };
 
     const handleCloseSettings = () => {
+        if (isPreviewingVoice) {
+            TTSService.stopCurrent();
+            setIsPreviewingVoice(false);
+        }
         // Restore theme to original settings (undo preview)
         let originalTheme = settings.theme;
         if (settings.theme === 'system') {
@@ -1131,16 +1204,170 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                                     value={tempSettings.ttsProvider || 'free'}
                                     onChange={e => setTempSettings({ ...tempSettings, ttsProvider: e.target.value as any })}
                                 >
-                                    <option value="free">Free Cloud (High Quality)</option>
+                                    <option value="edge">Edge Neural (Free, High Quality)</option>
+                                    <option value="free">Free Cloud (Google Translate)</option>
                                     <option value="system">System (Offline)</option>
                                     <option value="openai">OpenAI (Premium)</option>
                                 </select>
                                 <p className="setting-hint">
-                                    {tempSettings.ttsProvider === 'free' && "Uses high-quality free cloud voices."}
-                                    {tempSettings.ttsProvider === 'system' && "Uses built-in browser voices (robotic)."}
+                                    {tempSettings.ttsProvider === 'edge' && "Uses Microsoft Edge neural voices (natural, free, desktop; falls back to native/cloud on mobile or error)."}
+                                    {tempSettings.ttsProvider === 'free' && "Uses free Google Translate cloud voices."}
+                                    {tempSettings.ttsProvider === 'system' && "Uses built-in OS/browser voices (offline)."}
                                     {tempSettings.ttsProvider === 'openai' && "Requires OpenAI API Key above."}
                                 </p>
                             </div>
+
+                            {tempSettings.ttsProvider === 'edge' && (() => {
+                                const harmonizedLang = getLanguageConfig(
+                                    tempSettings.readAloudLanguage || tempSettings.podcastLanguage || tempSettings.summaryLanguage
+                                );
+                                const genderFilter = tempSettings.edgeVoiceGender || 'auto';
+                                const matchesGender = (v: EdgeVoiceInfo) => {
+                                    if (genderFilter === 'female') return v.gender === 'Female';
+                                    if (genderFilter === 'male') return v.gender === 'Male';
+                                    return true;
+                                };
+                                const filteredVoices = edgeVoices.filter(matchesGender);
+                                const multilingualVoices = filteredVoices.filter(v => v.isMultilingual);
+                                const localVoices = filteredVoices.filter(
+                                    v => !v.isMultilingual && v.langCode === harmonizedLang.code
+                                );
+                                const otherVoices = filteredVoices.filter(
+                                    v => !v.isMultilingual && v.langCode !== harmonizedLang.code
+                                );
+                                const resolvedVoice = resolveEdgeVoice(
+                                    harmonizedLang.code,
+                                    tempSettings.edgeVoice,
+                                    genderFilter
+                                );
+                                const isSelectedMultilingual = resolvedVoice.includes('Multilingual');
+                                const formatVoiceLabel = (v: EdgeVoiceInfo, includeLocale: boolean) => {
+                                    const style = v.personalities.length > 0 ? ` — ${v.personalities.join(', ')}` : '';
+                                    const loc = includeLocale ? ` (${v.locale})` : '';
+                                    return `${v.displayName}${loc} [${v.gender}]${style}`;
+                                };
+
+                                return (
+                                    <div
+                                        style={{
+                                            marginLeft: '12px',
+                                            paddingLeft: '12px',
+                                            borderLeft: '2px solid var(--border-color)',
+                                            marginBottom: '12px'
+                                        }}
+                                    >
+                                        <div className="setting-group">
+                                            <label>Voice Gender</label>
+                                            <select
+                                                value={genderFilter}
+                                                onChange={e => {
+                                                    const nextGender = e.target.value as 'auto' | 'female' | 'male';
+                                                    setTempSettings(prev => {
+                                                        const selectedInfo = edgeVoices.find(v => v.shortName === prev.edgeVoice);
+                                                        const keepVoice =
+                                                            !prev.edgeVoice ||
+                                                            prev.edgeVoice === 'auto' ||
+                                                            nextGender === 'auto' ||
+                                                            (selectedInfo && selectedInfo.gender.toLowerCase() === nextGender);
+                                                        return {
+                                                            ...prev,
+                                                            edgeVoiceGender: nextGender,
+                                                            edgeVoice: keepVoice ? prev.edgeVoice : 'auto'
+                                                        };
+                                                    });
+                                                }}
+                                            >
+                                                <option value="auto">Auto (Default)</option>
+                                                <option value="female">Female</option>
+                                                <option value="male">Male</option>
+                                            </select>
+                                        </div>
+
+                                        <div className="setting-group">
+                                            <label>Voice &amp; Style {isLoadingEdgeVoices ? '(Loading...)' : ''}</label>
+                                            <select
+                                                value={tempSettings.edgeVoice || 'auto'}
+                                                onChange={e => setTempSettings({ ...tempSettings, edgeVoice: e.target.value })}
+                                            >
+                                                <option value="auto">Auto (Match Article Language &amp; Gender)</option>
+                                                {multilingualVoices.length > 0 && (
+                                                    <optgroup label="Multilingual Neural (Reads Any Language)">
+                                                        {multilingualVoices.map(v => (
+                                                            <option key={v.shortName} value={v.shortName}>
+                                                                {formatVoiceLabel(v, true)}
+                                                            </option>
+                                                        ))}
+                                                    </optgroup>
+                                                )}
+                                                {localVoices.length > 0 && (
+                                                    <optgroup label={`${harmonizedLang.name} Neural Voices`}>
+                                                        {localVoices.map(v => (
+                                                            <option key={v.shortName} value={v.shortName}>
+                                                                {formatVoiceLabel(v, true)}
+                                                            </option>
+                                                        ))}
+                                                    </optgroup>
+                                                )}
+                                                {otherVoices.length > 0 && (
+                                                    <optgroup label="Other Languages">
+                                                        {otherVoices.map(v => (
+                                                            <option key={v.shortName} value={v.shortName}>
+                                                                {formatVoiceLabel(v, true)}
+                                                            </option>
+                                                        ))}
+                                                    </optgroup>
+                                                )}
+                                            </select>
+                                            <p className="setting-hint">Style &amp; tone (Warm, Expressive, Conversational, Authority, etc.) are built into each neural voice.</p>
+                                        </div>
+
+                                        <div className="setting-group">
+                                            <label>Speaking Speed</label>
+                                            <select
+                                                value={String(tempSettings.edgeRate ?? 1.0)}
+                                                onChange={e => setTempSettings({ ...tempSettings, edgeRate: Number(e.target.value) })}
+                                            >
+                                                <option value="0.8">0.8x (Slower)</option>
+                                                <option value="0.9">0.9x</option>
+                                                <option value="1">1.0x (Normal)</option>
+                                                <option value="1.1">1.1x</option>
+                                                <option value="1.25">1.25x (Faster)</option>
+                                                <option value="1.5">1.5x (Fast)</option>
+                                            </select>
+                                        </div>
+
+                                        <div className="setting-group">
+                                            <label>Voice Pitch</label>
+                                            <select
+                                                value={isSelectedMultilingual ? '+0Hz' : (tempSettings.edgePitch || '+0Hz')}
+                                                disabled={isSelectedMultilingual}
+                                                onChange={e => setTempSettings({ ...tempSettings, edgePitch: e.target.value as any })}
+                                            >
+                                                <option value="-10Hz">Deeper (-10Hz)</option>
+                                                <option value="-5Hz">Slightly Deeper (-5Hz)</option>
+                                                <option value="+0Hz">Normal (0Hz)</option>
+                                                <option value="+5Hz">Slightly Higher (+5Hz)</option>
+                                                <option value="+10Hz">Higher (+10Hz)</option>
+                                            </select>
+                                            {isSelectedMultilingual && (
+                                                <p className="setting-hint">Pitch adjustment is only supported for standard (non-Multilingual) voices.</p>
+                                            )}
+                                        </div>
+
+                                        <div className="setting-group">
+                                            <button
+                                                type="button"
+                                                className="btn-secondary"
+                                                onClick={handlePreviewEdgeVoice}
+                                                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                                            >
+                                                {isPreviewingVoice ? <Square size={14} /> : <Volume2 size={14} />}
+                                                <span>{isPreviewingVoice ? 'Stop Preview' : 'Preview Voice'}</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                );
+                            })()}
 
                             <div className="setting-group">
                                 <label>Language</label>
@@ -1610,6 +1837,10 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                     activeTab !== 'about' && (
                         <div className="modal-footer">
                             <button className="btn-primary" onClick={() => {
+                                if (isPreviewingVoice) {
+                                    TTSService.stopCurrent();
+                                    setIsPreviewingVoice(false);
+                                }
                                 onSettingsChange(tempSettings);
                                 setShowSettings(false);
                             }}>

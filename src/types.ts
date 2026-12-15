@@ -54,6 +54,16 @@ export type SummaryLength = 'short' | 'medium' | 'long';
 export type SummaryDepth = 'brief' | 'detailed' | 'comprehensive';
 export type PodcastStyle = 'summary' | 'discussion' | 'news-brief';
 
+export interface EdgeVoiceInfo {
+    shortName: string;
+    displayName: string;
+    gender: 'Female' | 'Male';
+    locale: string;
+    langCode: string;
+    personalities: string[];
+    isMultilingual: boolean;
+}
+
 // Reading Personalities
 export type ReadingPersonality =
     | 'focused-minimalist'
@@ -88,7 +98,11 @@ export interface AppSettings {
     ollamaUrl?: string;
     ollamaModel?: string;
     aiProvider: 'gemini' | 'openai' | 'claude' | 'ollama';
-    ttsProvider: 'system' | 'openai' | 'free';
+    ttsProvider: 'system' | 'openai' | 'free' | 'edge';
+    edgeVoiceGender?: 'auto' | 'female' | 'male';
+    edgeVoice?: string;
+    edgePitch?: '-10Hz' | '-5Hz' | '+0Hz' | '+5Hz' | '+10Hz';
+    edgeRate?: number;
     summaryTone: SummaryTone;
     summaryLanguage: string;
     summaryLength: SummaryLength;

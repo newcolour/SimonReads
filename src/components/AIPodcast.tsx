@@ -186,14 +186,15 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
 
     const playDialogueWithTTS = async (
         dialogue: Array<{ speaker: string; text: string }>,
-        targetLanguage?: string
+        targetLanguage?: string,
+        provider: 'system' | 'openai' | 'free' | 'edge' = 'free'
     ) => {
         const langConfig = getLanguageConfig(
             targetLanguage || settings.podcastLanguage || settings.summaryLanguage || settings.readAloudLanguage
         );
         const ttsLang = langConfig.code;
 
-        let useEdgeTTS = TTSService.isEdgeTTSAvailable();
+        let useEdgeTTS = provider === 'edge' && TTSService.isEdgeTTSAvailable();
 
         for (let i = 0; i < dialogue.length; i++) {
             if (!isPlayingRef.current) break;
@@ -222,11 +223,15 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                         TTSService.speakEdgeTTS(
                             text,
                             voice,
-                            1.0, // Normal rate for Edge-TTS (it already sounds natural)
+                            1.0, // Normal rate; base SSML rate/pitch applied from settings
                             () => resolve(),
                             (error) => {
                                 if (!isPlayingRef.current) return resolve();
                                 reject(error);
+                            },
+                            {
+                                ssmlRate: settings.edgeRate ?? 1.0,
+                                pitch: settings.edgePitch ?? '+0Hz'
                             }
                         ).catch((err) => {
                             if (!isPlayingRef.current) return resolve();
@@ -246,6 +251,8 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                     text,
                     language: ttsLang,
                     playbackRate: rate,
+                    ttsProvider: provider === 'system' ? 'system' : 'free',
+                    useSystemVoice: provider === 'system',
                     onEnd: () => resolve(),
                     onError: (error) => {
                         if (!isPlayingRef.current) return resolve();
@@ -300,7 +307,7 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                         await playDialogueWithOpenAI(dialogue);
                     } else {
                         console.log('Using TTS multi-voice for', activeLang.name);
-                        await playDialogueWithTTS(dialogue, activeLang.name);
+                        await playDialogueWithTTS(dialogue, activeLang.name, provider);
                     }
                     console.log('Dialogue playback complete');
                 } else {
@@ -349,6 +356,12 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                                 text: cleanedScript,
                                 language: activeLang.code,
                                 playbackRate: 1.0,
+                                ttsProvider: provider,
+                                voice: settings.edgeVoice,
+                                edgeVoiceGender: settings.edgeVoiceGender,
+                                edgePitch: settings.edgePitch,
+                                edgeRate: settings.edgeRate,
+                                useSystemVoice: provider === 'system',
                                 onEnd: () => {
                                     console.log('TTS ended');
                                     resolve();

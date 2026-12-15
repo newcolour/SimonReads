@@ -480,6 +480,12 @@ export default function Newsreel({
                     text: plainText,
                     language,
                     playbackRate,
+                    ttsProvider: provider,
+                    voice: settings.edgeVoice,
+                    edgeVoiceGender: settings.edgeVoiceGender,
+                    edgePitch: settings.edgePitch,
+                    edgeRate: settings.edgeRate,
+                    useSystemVoice: provider === 'system',
                     onEnd: () => {
                         setIsReadingAloud(false);
                         isReadingAloudRef.current = false;

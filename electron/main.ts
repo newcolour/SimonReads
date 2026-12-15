@@ -17,6 +17,11 @@ if (typeof global.File === 'undefined') {
 
 import * as cheerio from 'cheerio';
 import crypto from 'crypto';
+// Node 18 / Electron 27 main process does not expose Web Crypto API as globalThis.crypto
+// (required by msedge-tts Sec-MS-GEC SHA-256 hashing)
+if (typeof (globalThis as any).crypto === 'undefined') {
+  (globalThis as any).crypto = crypto.webcrypto;
+}
 import { Readability } from '@mozilla/readability';
 import { JSDOM } from 'jsdom';
 
@@ -153,7 +158,7 @@ ipcMain.handle('fetch-tts', async (event, { text, lang }) => {
       lang: lang || 'en',
       slow: false,
       host: 'https://translate.google.com',
-      timeout: 10000,
+      timeout: 20000,
       splitPunct: '.!?',
     });
     const base64List = results.map((result: { base64: string }) => result.base64);
@@ -165,107 +170,288 @@ ipcMain.handle('fetch-tts', async (event, { text, lang }) => {
   }
 });
 
-// Edge-TTS Handler - Uses Microsoft Edge's neural voices
-ipcMain.handle('fetch-edge-tts', async (event, { text, voice, rate }) => {
-  console.log('Edge-TTS: Received request for text length:', text.length, 'voice:', voice, 'rate:', rate);
-
-  const { exec } = require('child_process');
-  const { promisify } = require('util');
-  const execAsync = promisify(exec);
-  const os = require('os');
-
-  try {
-    // Create temp file paths
-    const tempDir = os.tmpdir();
-    const timestamp = Date.now();
-    const outputFile = path.join(tempDir, `edge-tts-${timestamp}.mp3`);
-    const textFile = path.join(tempDir, `edge-tts-text-${timestamp}.txt`);
-
-    // Write text to temp file to handle special characters
-    await fs.promises.writeFile(textFile, text, 'utf8');
-
-    // Build edge-tts command
-    // Format: edge-tts --voice "voice-name" --rate "+X%" --file input.txt --write-media output.mp3
-    const ratePercent = rate ? `${Math.round((rate - 1) * 100)}%` : '+0%';
-    const rateArg = ratePercent.startsWith('-') ? ratePercent : `+${ratePercent}`;
-
-    // Try to find edge-tts in common locations (pipx installs to ~/.local/bin)
-    const edgeTtsPath = process.env.HOME ?
-      `${process.env.HOME}/.local/bin/edge-tts` :
-      'edge-tts';
-
-    const command = `"${edgeTtsPath}" --voice "${voice}" --rate "${rateArg}" --file "${textFile}" --write-media "${outputFile}"`;
-
-    console.log('Edge-TTS: Executing command:', command);
-
-    // Execute edge-tts command
-    await execAsync(command, { timeout: 8000 });
-
-    // Read the generated audio file
-    const audioBuffer = await fs.promises.readFile(outputFile);
-    if (!audioBuffer || audioBuffer.length === 0) {
-      throw new Error('Edge-TTS produced an empty audio file');
-    }
-    const base64Audio = audioBuffer.toString('base64');
-
-    // Cleanup temp files
-    try {
-      await fs.promises.unlink(outputFile);
-      await fs.promises.unlink(textFile);
-    } catch (cleanupError) {
-      console.warn('Edge-TTS: Cleanup error:', cleanupError);
-    }
-
-    console.log('Edge-TTS: Successfully generated audio, size:', audioBuffer.length);
-    return base64Audio;
-  } catch (error) {
-    console.error('Edge-TTS Error:', error);
-
-    // Check if edge-tts is installed
-    if (error instanceof Error && error.message.includes('command not found')) {
-      throw new Error('edge-tts is not installed. Please install it with: pip install edge-tts');
-    }
-
-    throw error;
+// Lazy-load msedge-tts for Edge Neural TTS (pure Node, no Python CLI dependency)
+let msEdgeTTSModule: typeof import('msedge-tts') | null = null;
+const getMsEdgeTTS = async () => {
+  if (!msEdgeTTSModule) {
+    msEdgeTTSModule = await import('msedge-tts');
   }
+  return msEdgeTTSModule;
+};
+
+/**
+ * Strip XML-invalid control characters and escape XML entities before passing text to msedge-tts SSML.
+ */
+const escapeSSMLText = (text: string): string => {
+  return String(text || '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+    .trim();
+};
+
+const ALLOWED_EDGE_PITCHES = new Set(['-10Hz', '-5Hz', '+0Hz', '+5Hz', '+10Hz']);
+
+const formatEdgeVoiceDisplayName = (shortName: string): string => {
+  const withoutLocale = shortName.replace(/^[a-z]{2,}-[A-Z]{2,}-/, '');
+  if (withoutLocale.endsWith('MultilingualNeural')) {
+    const base = withoutLocale.slice(0, -'MultilingualNeural'.length);
+    return `${base} (Multilingual)`;
+  }
+  return withoutLocale.replace(/Neural$/, '');
+};
+
+const SUPPLEMENTAL_EDGE_VOICES = [
+  {
+    shortName: 'it-IT-GiuseppeMultilingualNeural',
+    displayName: 'Giuseppe (Multilingual)',
+    gender: 'Male' as const,
+    locale: 'it-IT',
+    langCode: 'it',
+    personalities: ['Warm', 'Expressive'],
+    isMultilingual: true,
+  },
+  {
+    shortName: 'it-IT-ElsaNeural',
+    displayName: 'Elsa',
+    gender: 'Female' as const,
+    locale: 'it-IT',
+    langCode: 'it',
+    personalities: ['Friendly', 'Clear'],
+    isMultilingual: false,
+  },
+];
+
+const FALLBACK_EDGE_VOICES = [
+  {
+    shortName: 'en-US-AndrewMultilingualNeural',
+    displayName: 'Andrew (Multilingual)',
+    gender: 'Male' as const,
+    locale: 'en-US',
+    langCode: 'en',
+    personalities: ['Warm', 'Confident', 'Authentic'],
+    isMultilingual: true,
+  },
+  {
+    shortName: 'en-US-AvaMultilingualNeural',
+    displayName: 'Ava (Multilingual)',
+    gender: 'Female' as const,
+    locale: 'en-US',
+    langCode: 'en',
+    personalities: ['Expressive', 'Caring', 'Friendly'],
+    isMultilingual: true,
+  },
+  {
+    shortName: 'en-US-BrianMultilingualNeural',
+    displayName: 'Brian (Multilingual)',
+    gender: 'Male' as const,
+    locale: 'en-US',
+    langCode: 'en',
+    personalities: ['Approachable', 'Casual', 'Sincere'],
+    isMultilingual: true,
+  },
+  {
+    shortName: 'en-US-EmmaMultilingualNeural',
+    displayName: 'Emma (Multilingual)',
+    gender: 'Female' as const,
+    locale: 'en-US',
+    langCode: 'en',
+    personalities: ['Cheerful', 'Clear', 'Conversational'],
+    isMultilingual: true,
+  },
+  ...SUPPLEMENTAL_EDGE_VOICES,
+  {
+    shortName: 'en-US-AriaNeural',
+    displayName: 'Aria',
+    gender: 'Female' as const,
+    locale: 'en-US',
+    langCode: 'en',
+    personalities: ['Positive', 'Confident'],
+    isMultilingual: false,
+  },
+  {
+    shortName: 'en-US-GuyNeural',
+    displayName: 'Guy',
+    gender: 'Male' as const,
+    locale: 'en-US',
+    langCode: 'en',
+    personalities: ['Passion'],
+    isMultilingual: false,
+  },
+  {
+    shortName: 'en-US-JennyNeural',
+    displayName: 'Jenny',
+    gender: 'Female' as const,
+    locale: 'en-US',
+    langCode: 'en',
+    personalities: ['Friendly', 'Considerate', 'Comfort'],
+    isMultilingual: false,
+  },
+  {
+    shortName: 'it-IT-IsabellaNeural',
+    displayName: 'Isabella',
+    gender: 'Female' as const,
+    locale: 'it-IT',
+    langCode: 'it',
+    personalities: ['Friendly', 'Positive'],
+    isMultilingual: false,
+  },
+  {
+    shortName: 'it-IT-DiegoNeural',
+    displayName: 'Diego',
+    gender: 'Male' as const,
+    locale: 'it-IT',
+    langCode: 'it',
+    personalities: ['Friendly', 'Positive'],
+    isMultilingual: false,
+  },
+];
+
+// Edge-TTS Handler - Uses Microsoft Edge's neural voices via msedge-tts
+ipcMain.handle('fetch-edge-tts', async (_event, { text, voice, rate, pitch }) => {
+  console.log('Edge-TTS: Received request for text length:', text?.length || 0, 'voice:', voice, 'rate:', rate, 'pitch:', pitch);
+
+  const escapedText = escapeSSMLText(text);
+  if (!escapedText) {
+    throw new Error('Edge-TTS received empty text');
+  }
+
+  const targetVoice = voice || 'en-US-AriaNeural';
+  // Microsoft closes the WebSocket if non-zero pitch is passed to Multilingual neural voices
+  const isMultilingual = targetVoice.includes('Multilingual');
+  const parsedRate = typeof rate === 'number' && Number.isFinite(rate) ? rate : 1.0;
+  const clampedRate = Math.min(2.0, Math.max(0.5, parsedRate));
+  const rateDeltaPct = Math.round((clampedRate - 1) * 100);
+  const ssmlRate = rateDeltaPct >= 0 ? `+${rateDeltaPct}%` : `${rateDeltaPct}%`;
+  const ssmlPitch = !isMultilingual && typeof pitch === 'string' && ALLOWED_EDGE_PITCHES.has(pitch) ? pitch : '+0Hz';
+
+  const { MsEdgeTTS, OUTPUT_FORMAT } = await getMsEdgeTTS();
+  const MAX_ATTEMPTS = 3;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const tts = new MsEdgeTTS({ connectionTimeoutMs: 12000, synthesisTimeoutMs: 30000 });
+
+    try {
+      await tts.setMetadata(targetVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      const { audioStream } = tts.toStream(escapedText, { rate: ssmlRate, pitch: ssmlPitch });
+
+      const audioBuffer = await new Promise<Buffer>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let settled = false;
+
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve(Buffer.concat(chunks));
+        };
+
+        audioStream.on('data', (chunk: Buffer | Uint8Array) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        audioStream.on('end', () => finish());
+        audioStream.on('error', (err: Error) => finish(err instanceof Error ? err : new Error(String(err))));
+        audioStream.on('close', () => {
+          if (!settled) {
+            if (chunks.length > 0) {
+              finish();
+            } else {
+              finish(new Error('Edge-TTS stream closed before audio data arrived'));
+            }
+          }
+        });
+      });
+
+      if (!audioBuffer || audioBuffer.length === 0) {
+        throw new Error('Edge-TTS produced an empty audio buffer');
+      }
+
+      console.log('Edge-TTS: Successfully generated audio, size:', audioBuffer.length);
+      return audioBuffer.toString('base64');
+    } catch (error) {
+      lastError = error;
+      if (attempt < MAX_ATTEMPTS) {
+        console.warn(`Edge-TTS attempt ${attempt}/${MAX_ATTEMPTS} failed, retrying:`, error instanceof Error ? error.message : error);
+        await new Promise((r) => setTimeout(r, 250));
+      } else {
+        console.error('Edge-TTS Error:', error);
+      }
+    } finally {
+      try {
+        tts.close();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
+  throw lastError;
 });
 
-// List available Edge-TTS voices
+// List available Edge-TTS voices with gender & personality metadata
 ipcMain.handle('list-edge-tts-voices', async () => {
-  const { exec } = require('child_process');
-  const { promisify } = require('util');
-  const execAsync = promisify(exec);
+  const { MsEdgeTTS } = await getMsEdgeTTS();
+  const tts = new MsEdgeTTS({ connectionTimeoutMs: 10000 });
 
   try {
-    const edgeTtsPath = process.env.HOME ?
-      `${process.env.HOME}/.local/bin/edge-tts` :
-      'edge-tts';
+    const rawVoices = await tts.getVoices();
+    const voiceMap = new Map<string, {
+      shortName: string;
+      displayName: string;
+      gender: 'Female' | 'Male';
+      locale: string;
+      langCode: string;
+      personalities: string[];
+      isMultilingual: boolean;
+    }>();
 
-    const { stdout } = await execAsync(`"${edgeTtsPath}" --list-voices`, { timeout: 10000 });
+    for (const v of rawVoices) {
+      const shortName = v.ShortName || v.Name;
+      if (!shortName) continue;
+      const locale = v.Locale || '';
+      const langCode = locale.split('-')[0].toLowerCase() || 'en';
+      const rawPersonalities = (v as any).VoiceTag?.VoicePersonalities;
+      const personalities = Array.isArray(rawPersonalities)
+        ? rawPersonalities.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0)
+        : [];
+      voiceMap.set(shortName, {
+        shortName,
+        displayName: formatEdgeVoiceDisplayName(shortName),
+        gender: v.Gender === 'Male' ? 'Male' : 'Female',
+        locale,
+        langCode,
+        personalities,
+        isMultilingual: shortName.includes('Multilingual'),
+      });
+    }
 
-    // Parse the voice list (format: Name: voice-name)
-    const voices = stdout
-      .split('\n')
-      .filter((line: string) => line.includes('Name:'))
-      .map((line: string) => {
-        const match = line.match(/Name:\s*(.+)/);
-        return match ? match[1].trim() : null;
-      })
-      .filter(Boolean);
+    for (const sup of SUPPLEMENTAL_EDGE_VOICES) {
+      if (!voiceMap.has(sup.shortName)) {
+        voiceMap.set(sup.shortName, sup);
+      }
+    }
 
+    const voices = Array.from(voiceMap.values()).sort((a, b) =>
+      a.displayName.localeCompare(b.displayName)
+    );
     console.log('Edge-TTS: Found', voices.length, 'voices');
     return voices;
   } catch (error) {
     console.error('Edge-TTS voice list error:', error);
-
-    // Return a default set of popular English voices if command fails
-    return [
-      'en-US-AriaNeural',
-      'en-US-GuyNeural',
-      'en-US-JennyNeural',
-      'en-GB-SoniaNeural',
-      'en-GB-RyanNeural'
-    ];
+    return [...FALLBACK_EDGE_VOICES].sort((a, b) => a.displayName.localeCompare(b.displayName));
+  } finally {
+    try {
+      tts.close();
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 });
 

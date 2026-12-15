@@ -147,6 +147,41 @@ export function languageCodeToName(input?: string): string {
     return getLanguageConfig(input).name;
 }
 
+export const EDGE_VOICE_PREVIEW_SAMPLES: Record<string, string> = {
+    en: 'Good morning! Here is a preview of your selected Edge Neural reading voice.',
+    it: 'Buongiorno! Questa è un’anteprima della voce neurale selezionata per la lettura.',
+    es: '¡Buenos días! Esta es una vista previa de la voz neuronal seleccionada para la lectura.',
+    fr: 'Bonjour ! Voici un aperçu de la voix neurale sélectionnée pour la lecture.',
+    de: 'Guten Morgen! Dies ist eine Vorschau auf die ausgewählte neuronale Lesestimme.',
+    pt: 'Bom dia! Esta é uma prévia da voz neural selecionada para leitura.',
+    nl: 'Goedemorgen! Dit is een voorbeeld van de geselecteerde neurale voorleesstem.',
+    ru: 'Доброе утро! Это предварительный просмотр выбранного нейронного голоса для чтения.',
+    zh: '早上好！这是所选神经网络朗读声音的预览。',
+    ja: 'おはようございます！選択されたニューラル音声のプレビューです。',
+};
+
+/**
+ * Resolve the Edge Neural voice ShortName given article/user language, explicit voice override,
+ * and preferred gender.
+ */
+export function resolveEdgeVoice(
+    languageInput?: string,
+    edgeVoice?: string,
+    edgeVoiceGender?: 'auto' | 'female' | 'male'
+): string {
+    if (edgeVoice && edgeVoice !== 'auto') {
+        return edgeVoice;
+    }
+    const langConfig = getLanguageConfig(languageInput);
+    if (edgeVoiceGender === 'male') {
+        return langConfig.edgeVoices.alex;
+    }
+    if (edgeVoiceGender === 'female') {
+        return langConfig.edgeVoices.jordan;
+    }
+    return langConfig.edgeVoices.narrator;
+}
+
 const LATIN_STOPWORDS: Record<string, Set<string>> = {
     en: new Set([
         'the', 'and', 'is', 'are', 'was', 'were', 'have', 'has', 'with', 'for',

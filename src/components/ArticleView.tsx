@@ -1641,6 +1641,11 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                             text,
                             language: langCode,
                             playbackRate: readAloudRateRef.current,
+                            ttsProvider: settings.ttsProvider || 'free',
+                            voice: settings.edgeVoice,
+                            edgeVoiceGender: settings.edgeVoiceGender,
+                            edgePitch: settings.edgePitch,
+                            edgeRate: settings.edgeRate,
                             useSystemVoice,
                             onEnd: () => {
                                 ttsControllerRef.current = null;

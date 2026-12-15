@@ -9,13 +9,18 @@
 
 import { Capacitor } from '@capacitor/core';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
-import { getLanguageConfig } from '../utils/languageUtils';
+import { getLanguageConfig, resolveEdgeVoice } from '../utils/languageUtils';
+import type { EdgeVoiceInfo } from '../types';
 
 export interface TTSOptions {
     text: string;
     language?: string;
     playbackRate?: number;
-    voice?: string; // For Edge-TTS: voice name like "en-US-AriaNeural"
+    voice?: string; // For Edge-TTS: voice name like "en-US-AriaNeural" or "auto"
+    ttsProvider?: 'system' | 'openai' | 'free' | 'edge';
+    edgeVoiceGender?: 'auto' | 'female' | 'male';
+    edgePitch?: string;
+    edgeRate?: number;
     useSystemVoice?: boolean; // Force browser/system speechSynthesis instead of cloud TTS
     onEnd?: () => void;
     onError?: (error: Error) => void;
@@ -34,7 +39,7 @@ class TTSServiceClass {
     private isPaused: boolean = false;
     private currentRate: number = 1.0;
     private currentSessionId: number = 0;
-    private edgeTTSFailed: boolean = false;
+    private cachedEdgeVoices: EdgeVoiceInfo[] | null = null;
 
     /**
      * Check if we're running on Electron
@@ -44,10 +49,10 @@ class TTSServiceClass {
     }
 
     /**
-     * Check if Edge-TTS should be attempted (Electron and not previously failed)
+     * Check if Edge-TTS should be attempted (available on Electron desktop)
      */
     isEdgeTTSAvailable(): boolean {
-        return this.isElectron() && !this.edgeTTSFailed;
+        return this.isElectron();
     }
 
     /**
@@ -61,7 +66,19 @@ class TTSServiceClass {
      * Speak text using the most appropriate TTS engine for the current platform
      */
     async speak(options: TTSOptions): Promise<TTSController> {
-        const { text, language = 'en', playbackRate = 1.0, useSystemVoice = false, onEnd, onError } = options;
+        const {
+            text,
+            language = 'en',
+            playbackRate = 1.0,
+            voice,
+            ttsProvider,
+            edgeVoiceGender,
+            edgePitch,
+            edgeRate,
+            useSystemVoice = false,
+            onEnd,
+            onError
+        } = options;
         const langConfig = getLanguageConfig(language);
         this.currentRate = playbackRate;
 
@@ -72,9 +89,22 @@ class TTSServiceClass {
             if (this.isNative()) {
                 // Use Capacitor TTS on Android/iOS (expects BCP-47 locale)
                 return await this.speakNative(text, langConfig.locale, playbackRate, onEnd, onError);
-            } else if (useSystemVoice) {
+            } else if (useSystemVoice || ttsProvider === 'system') {
                 // Explicit System (Offline) voice selection on desktop/web
                 return this.speakBrowser(text, langConfig.locale, playbackRate, onEnd, onError);
+            } else if (ttsProvider === 'edge' && this.isElectron()) {
+                // Use Edge Neural TTS via pure-Node msedge-tts IPC with google-tts-api fallback
+                const resolvedVoice = resolveEdgeVoice(language, voice, edgeVoiceGender);
+                return await this.speakEdgeElectron(
+                    text,
+                    resolvedVoice,
+                    langConfig.code,
+                    playbackRate,
+                    edgeRate ?? 1.0,
+                    edgePitch ?? '+0Hz',
+                    onEnd,
+                    onError
+                );
             } else if (this.isElectron()) {
                 // Use IPC to google-tts-api on Electron (expects 2-letter code)
                 return await this.speakElectron(text, langConfig.code, playbackRate, onEnd, onError);
@@ -174,64 +204,23 @@ class TTSServiceClass {
     }
 
     /**
-     * Electron TTS using google-tts-api via IPC with streaming queue,
-     * instant pause/resume, and real-time playback speed control.
+     * Shared Electron streaming queue for base64 MP3 segments fetched chunk-by-chunk over IPC.
      */
-    private async speakElectron(
-        text: string,
-        language: string,
+    private runElectronAudioQueue(
+        chunks: string[],
         rate: number,
+        fetchChunkAudio: (chunk: string) => Promise<string[]>,
         onEnd?: () => void,
         onError?: (error: Error) => void
-    ): Promise<TTSController> {
-        const ipcRenderer = (window as any).ipcRenderer;
-        if (!ipcRenderer) {
-            throw new Error('IPC not available');
-        }
-
+    ): TTSController {
         const sessionId = ++this.currentSessionId;
         this.isPlaying = true;
         this.isPaused = false;
         this.currentRate = rate;
 
-        // Split text into chunks for google-tts-api (max 200 chars per request)
-        const chunks = this.splitTextIntoChunks(text, 200);
         const audioSegments: string[] = [];
         let currentIndex = 0;
         let isFetchingComplete = false;
-
-        const controller: TTSController = {
-            pause: () => {
-                this.isPaused = true;
-                if (this.currentAudio) {
-                    this.currentAudio.pause();
-                }
-            },
-            resume: () => {
-                this.isPaused = false;
-                if (this.currentAudio) {
-                    this.currentAudio.play().catch(e => console.warn('Audio resume error:', e));
-                } else if (this.isPlaying) {
-                    playNext();
-                }
-            },
-            stop: () => {
-                if (sessionId === this.currentSessionId) {
-                    this.isPlaying = false;
-                    this.isPaused = false;
-                    if (this.currentAudio) {
-                        this.currentAudio.pause();
-                        this.currentAudio = null;
-                    }
-                }
-            },
-            setRate: (newRate: number) => {
-                this.currentRate = newRate;
-                if (this.currentAudio) {
-                    this.currentAudio.playbackRate = newRate;
-                }
-            }
-        };
 
         const playNext = () => {
             if (sessionId !== this.currentSessionId || !this.isPlaying) {
@@ -281,7 +270,41 @@ class TTSServiceClass {
             }
         };
 
-        // Start fetching segments in background and begin playback as soon as first arrives
+        const controller: TTSController = {
+            pause: () => {
+                this.isPaused = true;
+                if (this.currentAudio) {
+                    this.currentAudio.pause();
+                }
+            },
+            resume: () => {
+                this.isPaused = false;
+                if (this.currentAudio) {
+                    this.currentAudio.play().catch(e => console.warn('Audio resume error:', e));
+                } else if (this.isPlaying) {
+                    playNext();
+                }
+            },
+            stop: () => {
+                if (sessionId === this.currentSessionId) {
+                    this.currentSessionId++;
+                    this.isPlaying = false;
+                    this.isPaused = false;
+                    if (this.currentAudio) {
+                        this.currentAudio.pause();
+                        this.currentAudio = null;
+                    }
+                }
+            },
+            setRate: (newRate: number) => {
+                this.currentRate = newRate;
+                if (this.currentAudio) {
+                    this.currentAudio.playbackRate = newRate;
+                }
+            }
+        };
+
+        // Fetch segments in background and start playback as soon as the first arrives
         (async () => {
             try {
                 for (let i = 0; i < chunks.length; i++) {
@@ -289,10 +312,7 @@ class TTSServiceClass {
                         return;
                     }
 
-                    const base64List: string[] = await ipcRenderer.invoke('fetch-tts', {
-                        text: chunks[i],
-                        lang: language
-                    });
+                    const base64List = await fetchChunkAudio(chunks[i]);
 
                     if (sessionId !== this.currentSessionId || !this.isPlaying) {
                         return;
@@ -300,7 +320,6 @@ class TTSServiceClass {
 
                     audioSegments.push(...base64List);
 
-                    // If not currently playing and not paused, kick off playback!
                     if (!this.currentAudio && !this.isPaused) {
                         playNext();
                     }
@@ -308,7 +327,6 @@ class TTSServiceClass {
 
                 isFetchingComplete = true;
 
-                // If finished fetching while no audio is playing
                 if (!this.currentAudio && !this.isPaused) {
                     if (currentIndex < audioSegments.length) {
                         playNext();
@@ -326,16 +344,17 @@ class TTSServiceClass {
             }
         })();
 
-        // Controller returned IMMEDIATELY so pause/resume/speed buttons work right away!
+        // Controller returned immediately so pause/resume/speed buttons work right away
         return controller;
     }
 
     /**
-     * Edge-TTS using Microsoft Edge's neural voices via IPC
+     * Electron TTS using google-tts-api via IPC with streaming queue,
+     * instant pause/resume, and real-time playback speed control.
      */
-    async speakEdgeTTS(
+    private async speakElectron(
         text: string,
-        voice: string,
+        language: string,
         rate: number,
         onEnd?: () => void,
         onError?: (error: Error) => void
@@ -345,41 +364,171 @@ class TTSServiceClass {
             throw new Error('IPC not available');
         }
 
+        const chunks = this.splitTextIntoChunks(text, 200);
+        return this.runElectronAudioQueue(
+            chunks,
+            rate,
+            (chunk) => ipcRenderer.invoke('fetch-tts', { text: chunk, lang: language }),
+            onEnd,
+            onError
+        );
+    }
+
+    /**
+     * Electron Edge Neural TTS via IPC with automatic per-session fallback to google-tts-api.
+     */
+    private async speakEdgeElectron(
+        text: string,
+        voice: string,
+        fallbackLangCode: string,
+        playbackRate: number,
+        ssmlRate: number,
+        ssmlPitch: string,
+        onEnd?: () => void,
+        onError?: (error: Error) => void
+    ): Promise<TTSController> {
+        const ipcRenderer = (window as any).ipcRenderer;
+        if (!ipcRenderer) {
+            throw new Error('IPC not available');
+        }
+
+        const chunks = this.splitTextIntoChunks(text, 1200);
+        let useGoogleFallback = false;
+        let edgeErrorMsg = '';
+
+        const fetchGoogleSubChunks = async (chunk: string): Promise<string[]> => {
+            const subChunks = this.splitTextIntoChunks(chunk, 200);
+            const results: string[] = [];
+            for (const subChunk of subChunks) {
+                const base64List: string[] = await ipcRenderer.invoke('fetch-tts', {
+                    text: subChunk,
+                    lang: fallbackLangCode
+                });
+                results.push(...base64List);
+            }
+            return results;
+        };
+
+        return this.runElectronAudioQueue(
+            chunks,
+            playbackRate,
+            async (chunk) => {
+                if (!useGoogleFallback) {
+                    try {
+                        const base64Audio: string = await ipcRenderer.invoke('fetch-edge-tts', {
+                            text: chunk,
+                            voice,
+                            rate: ssmlRate,
+                            pitch: ssmlPitch
+                        });
+                        if (base64Audio && base64Audio.length > 0) {
+                            return [base64Audio];
+                        }
+                        throw new Error('Edge-TTS returned empty audio');
+                    } catch (err) {
+                        edgeErrorMsg = err instanceof Error ? err.message : String(err);
+                        console.warn('Edge-TTS failed, falling back to Free Cloud TTS for remaining chunks:', err);
+                        useGoogleFallback = true;
+                    }
+                }
+                try {
+                    return await fetchGoogleSubChunks(chunk);
+                } catch (fallbackErr) {
+                    const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+                    if (edgeErrorMsg) {
+                        throw new Error(`Edge-TTS failed (${edgeErrorMsg}); fallback also failed: ${fallbackMsg}`);
+                    }
+                    throw fallbackErr;
+                }
+            },
+            onEnd,
+            onError
+        );
+    }
+
+    /**
+     * Edge-TTS using Microsoft Edge's neural voices via IPC (used for multi-voice dialogue turns)
+     */
+    async speakEdgeTTS(
+        text: string,
+        voice: string,
+        rate: number,
+        onEnd?: () => void,
+        onError?: (error: Error) => void,
+        edgeOptions?: { ssmlRate?: number; pitch?: string }
+    ): Promise<TTSController> {
+        const ipcRenderer = (window as any).ipcRenderer;
+        if (!ipcRenderer) {
+            throw new Error('IPC not available');
+        }
+
+        const sessionId = ++this.currentSessionId;
         this.isPlaying = true;
+        this.isPaused = false;
+        this.currentRate = rate;
 
         try {
-            // Fetch audio from Edge-TTS
+            // Synthesize with configured base SSML rate/pitch; playbackRate scales live in HTMLAudioElement
             const base64Audio: string = await ipcRenderer.invoke('fetch-edge-tts', {
                 text,
                 voice,
-                rate
+                rate: edgeOptions?.ssmlRate ?? 1.0,
+                pitch: edgeOptions?.pitch ?? '+0Hz'
             });
+
+            if (sessionId !== this.currentSessionId || !this.isPlaying) {
+                onEnd?.();
+                return {
+                    pause: () => {},
+                    resume: () => {},
+                    stop: () => {},
+                    setRate: () => {}
+                };
+            }
 
             if (!base64Audio || base64Audio.length === 0) {
                 throw new Error('Edge-TTS returned empty audio');
             }
 
-            // Play the audio
             const audio = new Audio(`data:audio/mp3;base64,${base64Audio}`);
-            audio.playbackRate = rate;
+            audio.playbackRate = this.currentRate;
             this.currentAudio = audio;
 
             audio.onended = () => {
+                if (sessionId !== this.currentSessionId) return;
                 this.isPlaying = false;
-                this.currentAudio = null;
+                this.isPaused = false;
+                if (this.currentAudio === audio) {
+                    this.currentAudio = null;
+                }
                 onEnd?.();
             };
 
-            audio.onerror = (_e) => {
+            audio.onerror = () => {
+                if (sessionId !== this.currentSessionId) return;
                 this.isPlaying = false;
-                this.currentAudio = null;
+                this.isPaused = false;
+                if (this.currentAudio === audio) {
+                    this.currentAudio = null;
+                }
                 onError?.(new Error('Audio playback failed'));
             };
 
-            await audio.play();
+            if (!this.isPaused) {
+                await audio.play();
+            }
         } catch (error) {
+            if (sessionId !== this.currentSessionId) {
+                onEnd?.();
+                return {
+                    pause: () => {},
+                    resume: () => {},
+                    stop: () => {},
+                    setRate: () => {}
+                };
+            }
             this.isPlaying = false;
-            this.edgeTTSFailed = true;
+            this.isPaused = false;
             const err = error instanceof Error ? error : new Error(String(error));
             onError?.(err);
             throw err;
@@ -387,20 +536,29 @@ class TTSServiceClass {
 
         return {
             pause: () => {
+                if (sessionId !== this.currentSessionId) return;
+                this.isPaused = true;
                 if (this.currentAudio) {
                     this.currentAudio.pause();
                 }
             },
             resume: () => {
+                if (sessionId !== this.currentSessionId) return;
+                this.isPaused = false;
                 if (this.currentAudio) {
-                    this.currentAudio.play();
+                    this.currentAudio.play().catch(e => console.warn('Audio resume error:', e));
                 }
             },
             stop: () => {
-                this.isPlaying = false;
-                if (this.currentAudio) {
-                    this.currentAudio.pause();
-                    this.currentAudio = null;
+                if (sessionId === this.currentSessionId) {
+                    this.currentSessionId++;
+                    this.isPlaying = false;
+                    this.isPaused = false;
+                    if (this.currentAudio) {
+                        this.currentAudio.pause();
+                        this.currentAudio = null;
+                    }
+                    onEnd?.();
                 }
             },
             setRate: (newRate: number) => {
@@ -583,6 +741,83 @@ class TTSServiceClass {
      */
     isCurrentlyPlaying(): boolean {
         return this.isPlaying;
+    }
+
+    /**
+     * Fetch cached list of Microsoft Edge Neural voices (with gender & personality tags)
+     */
+    async getEdgeVoices(): Promise<EdgeVoiceInfo[]> {
+        if (this.cachedEdgeVoices && this.cachedEdgeVoices.length > 0) {
+            return this.cachedEdgeVoices;
+        }
+        const ipcRenderer = (window as any).ipcRenderer;
+        if (ipcRenderer) {
+            try {
+                const voices: EdgeVoiceInfo[] = await ipcRenderer.invoke('list-edge-tts-voices');
+                if (Array.isArray(voices) && voices.length > 0) {
+                    this.cachedEdgeVoices = voices;
+                    return voices;
+                }
+            } catch (e) {
+                console.warn('Failed to fetch Edge Neural voice list:', e);
+            }
+        }
+        return [
+            {
+                shortName: 'en-US-AndrewMultilingualNeural',
+                displayName: 'Andrew (Multilingual)',
+                gender: 'Male',
+                locale: 'en-US',
+                langCode: 'en',
+                personalities: ['Warm', 'Confident', 'Authentic'],
+                isMultilingual: true,
+            },
+            {
+                shortName: 'en-US-AvaMultilingualNeural',
+                displayName: 'Ava (Multilingual)',
+                gender: 'Female',
+                locale: 'en-US',
+                langCode: 'en',
+                personalities: ['Expressive', 'Caring', 'Friendly'],
+                isMultilingual: true,
+            },
+            {
+                shortName: 'it-IT-GiuseppeMultilingualNeural',
+                displayName: 'Giuseppe (Multilingual)',
+                gender: 'Male',
+                locale: 'it-IT',
+                langCode: 'it',
+                personalities: ['Warm', 'Expressive'],
+                isMultilingual: true,
+            },
+            {
+                shortName: 'it-IT-IsabellaNeural',
+                displayName: 'Isabella',
+                gender: 'Female',
+                locale: 'it-IT',
+                langCode: 'it',
+                personalities: ['Friendly', 'Positive'],
+                isMultilingual: false,
+            },
+            {
+                shortName: 'it-IT-DiegoNeural',
+                displayName: 'Diego',
+                gender: 'Male',
+                locale: 'it-IT',
+                langCode: 'it',
+                personalities: ['Friendly', 'Positive'],
+                isMultilingual: false,
+            },
+            {
+                shortName: 'en-US-AriaNeural',
+                displayName: 'Aria',
+                gender: 'Female',
+                locale: 'en-US',
+                langCode: 'en',
+                personalities: ['Positive', 'Confident'],
+                isMultilingual: false,
+            },
+        ];
     }
 
     /**
