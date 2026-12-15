@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { Sparkles, Loader, X, Volume2, RotateCw, FileDown, Pause, Play } from 'lucide-react';
+import { Newspaper, Mic, Loader, X, Volume2, RotateCw, FileDown, Pause, Play } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Article, AppSettings } from '../types';
+import { Article, AppSettings, Feed } from '../types';
 import { summarizeArticle } from '../summaryService';
 import { generateNewsreelPDF } from '../pdfService';
 import { fetchRelatedArticles } from '../relatedArticlesService';
@@ -10,6 +10,8 @@ import { TTSService, TTSController } from '../services/ttsService';
 import { getNewsreelState, subscribeToNewsreel, generateNewsreelInBackground, clearNewsreelCache } from '../services/newsreelService';
 import { scoreAndSortArticles, buildNewsreelScoringPrompt } from '../services/newsreelRankingService';
 import { cleanTextForTTS } from '../utils/ttsCleanUtils';
+import { getLanguageConfig } from '../utils/languageUtils';
+import AIPodcast from './AIPodcast';
 import './Newsreel.css';
 
 interface NewsreelProps {
@@ -18,6 +20,9 @@ interface NewsreelProps {
     onClose: () => void;
     onArticleClick?: (article: Article) => void;
     isDailyNewsreel?: boolean;
+    sourceFeed?: Feed | null;
+    feeds?: Feed[];
+    onSelectSourceFeed?: (feedId: string | null) => void;
 }
 
 function extractCategoriesFromSummary(markdown: string): { title: string; id: string }[] {
@@ -39,7 +44,18 @@ function extractCategoriesFromSummary(markdown: string): { title: string; id: st
     return cats;
 }
 
-export default function Newsreel({ articles, settings, onClose, onArticleClick, isDailyNewsreel = false }: NewsreelProps) {
+export default function Newsreel({
+    articles,
+    settings,
+    onClose,
+    onArticleClick,
+    isDailyNewsreel = false,
+    sourceFeed = null,
+    feeds = [],
+    onSelectSourceFeed
+}: NewsreelProps) {
+    const scopeFeedId = isDailyNewsreel ? (sourceFeed?.id || null) : null;
+    const scopeFeedTitle = isDailyNewsreel ? sourceFeed?.title : undefined;
     const [summary, setSummary] = useState<string | null>(null);
     const [activeCategory, setActiveCategory] = useState<string>('all');
     const [isSummarizing, setIsSummarizing] = useState(false);
@@ -48,7 +64,27 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
     const [isPaused, setIsPaused] = useState(false);
     const [playbackRate, setPlaybackRate] = useState(1.0);
     const [isExportingPdf, setIsExportingPdf] = useState(false);
+    const [showAIPodcast, setShowAIPodcast] = useState(false);
     const isReadingAloudRef = useRef(false);
+
+    // Effective AI settings for newsreel (respecting newsreel-specific overrides if configured)
+    const effectiveSettings = useMemo<AppSettings>(() => {
+        if (settings.newsreelUseGlobalAI === false) {
+            return {
+                ...settings,
+                aiProvider: settings.newsreelAiProvider || 'gemini',
+                geminiApiKey: settings.newsreelGeminiApiKey || settings.geminiApiKey,
+                geminiModel: settings.newsreelGeminiModel || settings.geminiModel || 'gemini-2.5-flash',
+                openaiApiKey: settings.newsreelOpenaiApiKey || settings.openaiApiKey,
+                openaiModel: settings.newsreelOpenaiModel || settings.openaiModel || 'gpt-4o-mini',
+                claudeApiKey: settings.newsreelClaudeApiKey || settings.claudeApiKey,
+                claudeModel: settings.newsreelClaudeModel || settings.claudeModel || 'claude-3-haiku-20240307',
+                ollamaUrl: settings.newsreelOllamaUrl || settings.ollamaUrl || 'http://localhost:11434',
+                ollamaModel: settings.newsreelOllamaModel || settings.ollamaModel || 'llama3',
+            };
+        }
+        return settings;
+    }, [settings]);
     const isGeneratingRef = useRef(false);
     const audioRef = useRef<HTMLAudioElement | null>(null);
     const ttsControllerRef = useRef<TTSController | null>(null);
@@ -81,25 +117,25 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
         };
     }, []);
 
-    // Subscribe to background newsreel service for daily newsreel
+    // Subscribe to background newsreel service for daily newsreel (scoped globally or per-source)
     useEffect(() => {
         if (isDailyNewsreel) {
-            // Check if we have a cached result from background generation
-            const state = getNewsreelState();
-            if (state.summary) {
-                setSummary(state.summary);
-                setIsSummarizing(false);
-                setError(null);
-            } else if (state.isGenerating) {
-                setIsSummarizing(true);
-            }
+            setActiveCategory('all');
+            const state = getNewsreelState(scopeFeedId);
+            setSummary(state.summary || null);
+            setError(state.error || null);
+            setIsSummarizing(state.isGenerating);
 
-            // Subscribe to updates
-            const unsubscribe = subscribeToNewsreel((newState) => {
+            // Subscribe to updates for the active scope only
+            const unsubscribe = subscribeToNewsreel((newState, updatedFeedId) => {
+                if ((updatedFeedId || null) !== scopeFeedId) return;
+
                 if (newState.summary) {
                     setSummary(newState.summary);
                     setIsSummarizing(false);
                     setError(null);
+                } else if (!newState.isGenerating) {
+                    setSummary(null);
                 }
                 if (newState.error) {
                     setError(newState.error);
@@ -107,20 +143,21 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
                 }
                 if (newState.isGenerating) {
                     setIsSummarizing(true);
+                    setError(null);
                 }
             });
 
             return unsubscribe;
         }
-    }, [isDailyNewsreel]);
+    }, [isDailyNewsreel, scopeFeedId]);
 
     useEffect(() => {
         // Don't regenerate if we're exporting a PDF - prevent race conditions
         if (isExportingPdf) return;
 
-        // For daily newsreel, check global service first
+        // For daily newsreel, check global/source service first
         if (isDailyNewsreel) {
-            const state = getNewsreelState();
+            const state = getNewsreelState(scopeFeedId);
 
             // 1. If we already have a generated summary from background service, use it and NEVER auto-regenerate
             if (state.summary) {
@@ -132,21 +169,22 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
                 return;
             }
 
-            // 2. If component already has summary in local state, do not regenerate
-            if (summary) {
-                return;
-            }
-
-            // 3. If background is currently generating, wait for it
+            // 2. If background is currently generating, wait for it
             if (state.isGenerating) {
                 console.log('⏳ Background generation in progress...');
                 setIsSummarizing(true);
                 return;
             }
 
-            // 4. Otherwise start initial background generation (first time only)
-            console.log('📰 Starting initial background newsreel generation...');
-            generateNewsreelInBackground(articles, settings, true, false);
+            // 3. If there's an error already recorded or no articles to summarize, stop here
+            if (state.error || articles.length === 0) {
+                setIsSummarizing(false);
+                return;
+            }
+
+            // 4. Otherwise start initial background generation (first time only for this scope)
+            console.log(`📰 Starting initial background newsreel generation (${scopeFeedTitle || 'Global'})...`);
+            generateNewsreelInBackground(articles, settings, true, false, scopeFeedId, scopeFeedTitle);
             setIsSummarizing(true);
             return;
         }
@@ -185,7 +223,7 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
         // 4. Initial generation for this custom selection
         console.log('📰 Generating newsreel for selected articles...');
         generateNewsreel(articleHash, false);
-    }, [articles, isExportingPdf, CACHE_KEY, isDailyNewsreel]);
+    }, [articles, isExportingPdf, CACHE_KEY, isDailyNewsreel, scopeFeedId, scopeFeedTitle]);
 
     const handleTogglePause = () => {
         if (isPaused) {
@@ -239,26 +277,6 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
         setError(null);
 
         try {
-            // Build effective settings for newsreel
-            // Newsreel works best with cloud models (Gemini), so use newsreel-specific settings
-            // or default to Gemini if no newsreel-specific AI is configured
-            const useNewsreelAI = settings.newsreelUseGlobalAI === false;
-            const effectiveSettings: AppSettings = useNewsreelAI ? {
-                ...settings,
-                aiProvider: settings.newsreelAiProvider || 'gemini',
-                geminiApiKey: settings.newsreelGeminiApiKey || settings.geminiApiKey,
-                geminiModel: settings.newsreelGeminiModel || settings.geminiModel || 'gemini-2.5-flash',
-                openaiApiKey: settings.newsreelOpenaiApiKey || settings.openaiApiKey,
-                openaiModel: settings.newsreelOpenaiModel || settings.openaiModel || 'gpt-4o-mini',
-                claudeApiKey: settings.newsreelClaudeApiKey || settings.claudeApiKey,
-                claudeModel: settings.newsreelClaudeModel || settings.claudeModel || 'claude-3-haiku-20240307',
-                ollamaUrl: settings.newsreelOllamaUrl || settings.ollamaUrl || 'http://localhost:11434',
-                ollamaModel: settings.newsreelOllamaModel || settings.ollamaModel || 'llama3',
-            } : {
-                // Use global AI settings as-is (including Ollama)
-                ...settings,
-            };
-
             // Determine model name for logging
             let modelName = effectiveSettings.geminiModel || 'gemini-2.5-flash';
             if (effectiveSettings.aiProvider === 'openai') modelName = effectiveSettings.openaiModel || 'gpt-4o-mini';
@@ -402,12 +420,14 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
         sessionStorage.removeItem(CACHE_KEY); // Clear local cache
 
         if (isDailyNewsreel) {
-            // Clear global service cache and start fresh background generation
-            clearNewsreelCache();
+            // Clear global/source service cache and start fresh background generation
+            clearNewsreelCache(scopeFeedId);
             setSummary(null);
             setError(null);
-            setIsSummarizing(true);
-            generateNewsreelInBackground(articles, settings, true, true);
+            if (articles.length > 0) {
+                setIsSummarizing(true);
+                generateNewsreelInBackground(articles, settings, true, true, scopeFeedId, scopeFeedTitle);
+            }
         } else {
             // For custom newsreel, use local generation with force = true
             const articleHash = articles.map(a => a.id).sort().join('|');
@@ -443,7 +463,9 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
         setIsReadingAloud(true);
         isReadingAloudRef.current = true;
         const provider = settings.ttsProvider || 'free';
-        const language = settings.readAloudLanguage || 'en';
+        const language = getLanguageConfig(
+            effectiveSettings.summaryLanguage || settings.readAloudLanguage
+        ).code;
 
         try {
             if (provider === 'openai' && settings.openaiApiKey) {
@@ -549,7 +571,7 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
         const articlesCopy = [...articles];
 
         try {
-            await generateNewsreelPDF(summary, articlesCopy, settings);
+            await generateNewsreelPDF(summary, articlesCopy, settings, scopeFeedTitle);
         } catch (error) {
             console.error('PDF export failed:', error);
             alert(`Failed to export PDF: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`);
@@ -675,8 +697,24 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
         <div className="newsreel">
             <div className="newsreel-header">
                 <div className="newsreel-title">
-                    <Sparkles size={18} className="sparkles-icon" />
-                    <h2>{isDailyNewsreel ? 'Daily Newsreel' : 'Newsreel Summary'}</h2>
+                    <Newspaper size={18} className="newsreel-icon" />
+                    <h2>{isDailyNewsreel ? (sourceFeed ? `Daily Newsreel: ${sourceFeed.title}` : 'Daily Newsreel') : 'Newsreel Summary'}</h2>
+                    {isDailyNewsreel && feeds.length > 0 && onSelectSourceFeed && (
+                        <select
+                            className="newsreel-source-select"
+                            value={scopeFeedId || ''}
+                            onChange={(e) => onSelectSourceFeed(e.target.value || null)}
+                            title="Switch Newsreel Source"
+                            aria-label="Select newsreel source"
+                        >
+                            <option value="">🌐 All Sources</option>
+                            {feeds.map(f => (
+                                <option key={f.id} value={f.id}>
+                                    {f.title}
+                                </option>
+                            ))}
+                        </select>
+                    )}
                     <span className="article-count">{articles.length} articles</span>
                 </div>
                 <div className="newsreel-actions">
@@ -705,6 +743,19 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
                         title={isReadingAloud ? "Stop Reading" : "Read Aloud"}
                     >
                         {isReadingAloud ? <X size={18} /> : <Volume2 size={18} />}
+                    </button>
+                    <button
+                        className={`icon-btn ${showAIPodcast ? 'active' : ''}`}
+                        onClick={() => {
+                            if (isReadingAloud) {
+                                handleReadAloud();
+                            }
+                            setShowAIPodcast(true);
+                        }}
+                        disabled={isSummarizing || !summary}
+                        title="AI Podcast"
+                    >
+                        <Mic size={18} />
                     </button>
                     <button
                         className="action-btn"
@@ -846,8 +897,20 @@ export default function Newsreel({ articles, settings, onClose, onArticleClick, 
                             {summary}
                         </ReactMarkdown>
                     </div>
+                ) : articles.length === 0 ? (
+                    <div className="newsreel-empty">
+                        <p>No recent articles available{sourceFeed ? ` for ${sourceFeed.title}` : ''}.</p>
+                    </div>
                 ) : null}
             </div>
+            {showAIPodcast && summary && (
+                <AIPodcast
+                    articleTitle={isDailyNewsreel ? (sourceFeed ? `Daily Newsreel: ${sourceFeed.title}` : 'Daily Newsreel') : 'Newsreel Summary'}
+                    articleContent={summary}
+                    settings={effectiveSettings}
+                    onClose={() => setShowAIPodcast(false)}
+                />
+            )}
         </div>
     );
 }

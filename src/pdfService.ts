@@ -727,7 +727,8 @@ interface NewsreelSection {
 export async function generateNewsreelPDF(
     markdownContent: string,
     articles: Article[],
-    _settings: AppSettings
+    _settings: AppSettings,
+    sourceTitle?: string
 ): Promise<void> {
     try {
         console.log('Starting Newsreel PDF generation...');
@@ -761,7 +762,8 @@ export async function generateNewsreelPDF(
         pdf.setFontSize(10);
         pdf.setFont('times', 'italic');
         pdf.setTextColor(80, 80, 80);
-        pdf.text('All the News That\'s Fit to Read', pageWidth / 2, 33, { align: 'center' }); 
+        const tagline = sourceTitle ? `${sourceTitle} Edition — All the News That's Fit to Read` : 'All the News That\'s Fit to Read';
+        pdf.text(tagline, pageWidth / 2, 33, { align: 'center' }); 
 
         const today = new Date();
         const dateStr = today.toLocaleDateString('en-US', {
@@ -1044,7 +1046,8 @@ export async function generateNewsreelPDF(
         }
 
         // Save the PDF
-        const filename = `SimonNewsreel_${today.toISOString().split('T')[0]}.pdf`;
+        const safeSourceSlug = sourceTitle ? `_${sourceTitle.replace(/[^a-zA-Z0-9_-]/g, '_')}` : '';
+        const filename = `SimonNewsreel${safeSourceSlug}_${today.toISOString().split('T')[0]}.pdf`;
         if (Capacitor.isNativePlatform()) {
             try {
                 const base64data = pdf.output('datauristring').split(',')[1];

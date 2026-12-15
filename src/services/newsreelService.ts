@@ -4,8 +4,8 @@ import { fetchRelatedArticles } from '../relatedArticlesService';
 import { safeFetch } from '../utils/fetchUtils';
 import { scoreAndSortArticles, buildNewsreelScoringPrompt } from './newsreelRankingService';
 
-// Global state for background newsreel generation
-interface NewsreelState {
+// Global & per-source state for background newsreel generation
+export interface NewsreelState {
     isGenerating: boolean;
     summary: string | null;
     articleHash: string | null;
@@ -14,11 +14,31 @@ interface NewsreelState {
     generatedAt: number | null;
 }
 
-const STORAGE_KEY = 'simonreads_daily_newsreel';
+const GLOBAL_STORAGE_KEY = 'simonreads_daily_newsreel';
+const SOURCE_STORAGE_PREFIX = 'simonreads_daily_newsreel_feed_';
 
-function loadPersistedNewsreel(): Partial<NewsreelState> {
+function getScopeKey(feedId?: string | null): string {
+    return feedId || 'global';
+}
+
+function getStorageKey(feedId?: string | null): string {
+    return feedId ? `${SOURCE_STORAGE_PREFIX}${feedId}` : GLOBAL_STORAGE_KEY;
+}
+
+function createEmptyState(): NewsreelState {
+    return {
+        isGenerating: false,
+        summary: null,
+        articleHash: null,
+        error: null,
+        progress: '',
+        generatedAt: null
+    };
+}
+
+function loadPersistedNewsreel(feedId?: string | null): Partial<NewsreelState> {
     try {
-        const stored = localStorage.getItem(STORAGE_KEY);
+        const stored = localStorage.getItem(getStorageKey(feedId));
         if (stored) {
             const data = JSON.parse(stored);
             if (data && data.summary) {
@@ -35,39 +55,50 @@ function loadPersistedNewsreel(): Partial<NewsreelState> {
     return {};
 }
 
-function persistNewsreel(state: NewsreelState) {
+function persistNewsreel(state: NewsreelState, feedId?: string | null) {
     try {
+        const key = getStorageKey(feedId);
         if (state.summary) {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            localStorage.setItem(key, JSON.stringify({
                 summary: state.summary,
                 articleHash: state.articleHash,
                 generatedAt: state.generatedAt
             }));
         } else {
-            localStorage.removeItem(STORAGE_KEY);
+            localStorage.removeItem(key);
         }
     } catch (e) {
         console.error('Failed to persist newsreel to localStorage', e);
     }
 }
 
-const persisted = loadPersistedNewsreel();
+const stateMap = new Map<string, NewsreelState>();
 
-let currentState: NewsreelState = {
-    isGenerating: false,
-    summary: persisted.summary || null,
-    articleHash: persisted.articleHash || null,
-    error: null,
-    progress: '',
-    generatedAt: persisted.generatedAt || null
-};
+function getOrInitScopeState(feedId?: string | null): NewsreelState {
+    const scopeKey = getScopeKey(feedId);
+    let existing = stateMap.get(scopeKey);
+    if (!existing) {
+        const persisted = loadPersistedNewsreel(feedId);
+        existing = {
+            ...createEmptyState(),
+            summary: persisted.summary || null,
+            articleHash: persisted.articleHash || null,
+            generatedAt: persisted.generatedAt || null
+        };
+        stateMap.set(scopeKey, existing);
+    }
+    return existing;
+}
+
+// Initialize global scope eagerly so existing subscribers have initial state ready
+getOrInitScopeState(null);
 
 // Listeners for state changes
-type StateListener = (state: NewsreelState) => void;
+type StateListener = (state: NewsreelState, feedId: string | null, feedTitle?: string) => void;
 const listeners: Set<StateListener> = new Set();
 
-export function getNewsreelState(): NewsreelState {
-    return { ...currentState };
+export function getNewsreelState(feedId?: string | null): NewsreelState {
+    return { ...getOrInitScopeState(feedId) };
 }
 
 export function subscribeToNewsreel(listener: StateListener): () => void {
@@ -75,19 +106,24 @@ export function subscribeToNewsreel(listener: StateListener): () => void {
     return () => listeners.delete(listener);
 }
 
-function notifyListeners() {
-    const state = getNewsreelState();
-    listeners.forEach(listener => listener(state));
+function notifyListeners(feedId: string | null, feedTitle?: string) {
+    const state = getNewsreelState(feedId);
+    listeners.forEach(listener => listener(state, feedId, feedTitle));
 }
 
-function updateState(updates: Partial<NewsreelState>) {
-    currentState = { ...currentState, ...updates };
-    notifyListeners();
+function updateState(updates: Partial<NewsreelState>, feedId: string | null = null, feedTitle?: string) {
+    const scopeKey = getScopeKey(feedId);
+    const current = getOrInitScopeState(feedId);
+    const next = { ...current, ...updates };
+    stateMap.set(scopeKey, next);
+    notifyListeners(feedId, feedTitle);
+    return next;
 }
 
-export function clearNewsreelCache() {
+export function clearNewsreelCache(feedId?: string | null) {
+    const normalizedFeedId = feedId || null;
     try {
-        localStorage.removeItem(STORAGE_KEY);
+        localStorage.removeItem(getStorageKey(normalizedFeedId));
     } catch (e) {
         console.error('Failed to remove newsreel from localStorage', e);
     }
@@ -96,26 +132,32 @@ export function clearNewsreelCache() {
         articleHash: null,
         error: null,
         generatedAt: null
-    });
+    }, normalizedFeedId);
 }
 
 export async function generateNewsreelInBackground(
     articles: Article[],
     settings: AppSettings,
     isDailyNewsreel: boolean,
-    force: boolean = false
+    force: boolean = false,
+    feedId: string | null = null,
+    feedTitle?: string
 ): Promise<void> {
     if (articles.length === 0) return;
 
-    // Check if already generating - never start duplicate generation
-    if (currentState.isGenerating) {
-        console.log('⏳ Newsreel generation already in progress, skipping trigger');
+    const normalizedFeedId = feedId || null;
+    const scopeState = getOrInitScopeState(normalizedFeedId);
+    const formatProgress = (msg: string) => feedTitle ? `${feedTitle}: ${msg}` : msg;
+
+    // Check if already generating for this scope - never start duplicate generation
+    if (scopeState.isGenerating) {
+        console.log(`⏳ Newsreel generation already in progress for ${getScopeKey(normalizedFeedId)}, skipping trigger`);
         return;
     }
 
     // Check if we already have a generated summary - only regenerate on explicit button push
-    if (currentState.summary && !force) {
-        console.log('✅ Newsreel summary already generated. Regeneration requires manual button push.');
+    if (scopeState.summary && !force) {
+        console.log(`✅ Newsreel summary already generated for ${getScopeKey(normalizedFeedId)}. Regeneration requires manual button push.`);
         return;
     }
 
@@ -125,9 +167,9 @@ export async function generateNewsreelInBackground(
     updateState({
         isGenerating: true,
         error: null,
-        progress: 'Starting newsreel generation...',
+        progress: formatProgress('Starting newsreel generation...'),
         articleHash: articleHash
-    });
+    }, normalizedFeedId, feedTitle);
 
     try {
         // Build effective settings for newsreel
@@ -158,7 +200,7 @@ export async function generateNewsreelInBackground(
             // Use global AI settings as-is (including Ollama)
         };
 
-        updateState({ progress: `Ranking and fetching ${articles.length} articles...` });
+        updateState({ progress: formatProgress(`Ranking and fetching ${articles.length} articles...`) }, normalizedFeedId, feedTitle);
 
         // Pre-rank candidate articles by heuristic importance (clustering, recency, impact signals)
         const rankedArticles = scoreAndSortArticles(articles);
@@ -207,18 +249,18 @@ export async function generateNewsreelInBackground(
             })
         );
 
-        updateState({ progress: 'Evaluating importance and generating AI digest...' });
+        updateState({ progress: formatProgress('Evaluating importance and generating AI digest...') }, normalizedFeedId, feedTitle);
 
         const combinedContent = articleContents.map((item, index) => {
             return `Article ${index + 1}: ${item.title}\nURL: ${item.url}\n${item.content}`;
         }).join('\n\n---\n\n');
 
         const targetLanguage = effectiveSettings.summaryLanguage || 'English';
-        const instruction = buildNewsreelScoringPrompt(rankedArticles.length, targetLanguage);
+        const instruction = buildNewsreelScoringPrompt(rankedArticles.length, targetLanguage, feedTitle);
 
         let result = await summarizeArticle(combinedContent, effectiveSettings.geminiApiKey || '', effectiveSettings, instruction);
 
-        updateState({ progress: 'Adding related articles...' });
+        updateState({ progress: formatProgress('Adding related articles...') }, normalizedFeedId, feedTitle);
 
         // Post-process to add "To know more" sections
         const queryRegex = /SEARCH_QUERY: (.*)/g;
@@ -244,23 +286,23 @@ export async function generateNewsreelInBackground(
             }
         }
 
-        updateState({
+        const completedState = updateState({
             isGenerating: false,
             summary: result,
             error: null,
-            progress: 'Newsreel ready!',
+            progress: formatProgress('Newsreel ready!'),
             generatedAt: Date.now()
-        });
-        persistNewsreel(currentState);
+        }, normalizedFeedId, feedTitle);
+        persistNewsreel(completedState, normalizedFeedId);
 
-        console.log('✅ Background newsreel generation complete');
+        console.log(`✅ Background newsreel generation complete (${getScopeKey(normalizedFeedId)})`);
 
     } catch (err: any) {
         updateState({
             isGenerating: false,
             error: err.message,
             progress: ''
-        });
+        }, normalizedFeedId, feedTitle);
         console.error('❌ Background newsreel generation failed:', err);
     }
 }

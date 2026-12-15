@@ -9,12 +9,14 @@
 
 import { Capacitor } from '@capacitor/core';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
+import { getLanguageConfig } from '../utils/languageUtils';
 
 export interface TTSOptions {
     text: string;
     language?: string;
     playbackRate?: number;
     voice?: string; // For Edge-TTS: voice name like "en-US-AriaNeural"
+    useSystemVoice?: boolean; // Force browser/system speechSynthesis instead of cloud TTS
     onEnd?: () => void;
     onError?: (error: Error) => void;
 }
@@ -32,12 +34,20 @@ class TTSServiceClass {
     private isPaused: boolean = false;
     private currentRate: number = 1.0;
     private currentSessionId: number = 0;
+    private edgeTTSFailed: boolean = false;
 
     /**
      * Check if we're running on Electron
      */
     private isElectron(): boolean {
         return !!(window as any).ipcRenderer;
+    }
+
+    /**
+     * Check if Edge-TTS should be attempted (Electron and not previously failed)
+     */
+    isEdgeTTSAvailable(): boolean {
+        return this.isElectron() && !this.edgeTTSFailed;
     }
 
     /**
@@ -51,7 +61,8 @@ class TTSServiceClass {
      * Speak text using the most appropriate TTS engine for the current platform
      */
     async speak(options: TTSOptions): Promise<TTSController> {
-        const { text, language = 'en', playbackRate = 1.0, onEnd, onError } = options;
+        const { text, language = 'en', playbackRate = 1.0, useSystemVoice = false, onEnd, onError } = options;
+        const langConfig = getLanguageConfig(language);
         this.currentRate = playbackRate;
 
         // Stop any current playback
@@ -59,20 +70,23 @@ class TTSServiceClass {
 
         try {
             if (this.isNative()) {
-                // Use Capacitor TTS on Android/iOS
-                return await this.speakNative(text, language, playbackRate, onEnd, onError);
+                // Use Capacitor TTS on Android/iOS (expects BCP-47 locale)
+                return await this.speakNative(text, langConfig.locale, playbackRate, onEnd, onError);
+            } else if (useSystemVoice) {
+                // Explicit System (Offline) voice selection on desktop/web
+                return this.speakBrowser(text, langConfig.locale, playbackRate, onEnd, onError);
             } else if (this.isElectron()) {
-                // Use IPC to google-tts-api on Electron
-                return await this.speakElectron(text, language, playbackRate, onEnd, onError);
+                // Use IPC to google-tts-api on Electron (expects 2-letter code)
+                return await this.speakElectron(text, langConfig.code, playbackRate, onEnd, onError);
             } else {
                 // Fallback to browser speechSynthesis
-                return this.speakBrowser(text, playbackRate, onEnd, onError);
+                return this.speakBrowser(text, langConfig.locale, playbackRate, onEnd, onError);
             }
         } catch (error) {
             console.error('TTS error:', error);
             onError?.(error instanceof Error ? error : new Error(String(error)));
             // Fallback to browser TTS on error
-            return this.speakBrowser(text, playbackRate, onEnd, onError);
+            return this.speakBrowser(text, langConfig.locale, playbackRate, onEnd, onError);
         }
     }
 
@@ -298,7 +312,7 @@ class TTSServiceClass {
                 if (!this.currentAudio && !this.isPaused) {
                     if (currentIndex < audioSegments.length) {
                         playNext();
-                    } else if (currentIndex > 0) {
+                    } else {
                         this.isPlaying = false;
                         onEnd?.();
                     }
@@ -341,6 +355,10 @@ class TTSServiceClass {
                 rate
             });
 
+            if (!base64Audio || base64Audio.length === 0) {
+                throw new Error('Edge-TTS returned empty audio');
+            }
+
             // Play the audio
             const audio = new Audio(`data:audio/mp3;base64,${base64Audio}`);
             audio.playbackRate = rate;
@@ -361,7 +379,10 @@ class TTSServiceClass {
             await audio.play();
         } catch (error) {
             this.isPlaying = false;
-            throw error;
+            this.edgeTTSFailed = true;
+            const err = error instanceof Error ? error : new Error(String(error));
+            onError?.(err);
+            throw err;
         }
 
         return {
@@ -392,44 +413,91 @@ class TTSServiceClass {
     }
 
     /**
-     * Browser TTS using Web Speech API
+     * Browser TTS using Web Speech API (chunked sequentially for long texts)
      */
     private speakBrowser(
         text: string,
+        language: string,
         rate: number,
         onEnd?: () => void,
         onError?: (error: Error) => void
     ): TTSController {
+        const sessionId = ++this.currentSessionId;
         this.isPlaying = true;
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.rate = rate;
+        this.isPaused = false;
+        this.currentRate = rate;
 
-        utterance.onend = () => {
-            this.isPlaying = false;
-            onEnd?.();
+        const langConfig = getLanguageConfig(language);
+        const chunks = this.splitTextIntoChunks(text, 240);
+        let chunkIndex = 0;
+
+        const pickVoice = (): SpeechSynthesisVoice | undefined => {
+            const voices = window.speechSynthesis.getVoices();
+            if (voices.length === 0) return undefined;
+            const exactLocale = voices.find(v => v.lang.toLowerCase() === langConfig.locale.toLowerCase());
+            const codeMatch = voices.find(v => v.lang.toLowerCase().startsWith(langConfig.code.toLowerCase()));
+            return exactLocale || codeMatch;
         };
 
-        utterance.onerror = (event) => {
-            this.isPlaying = false;
-            onError?.(new Error(event.error || 'Speech synthesis error'));
+        const speakNextChunk = () => {
+            if (sessionId !== this.currentSessionId || !this.isPlaying) {
+                return;
+            }
+
+            if (chunkIndex >= chunks.length) {
+                this.isPlaying = false;
+                onEnd?.();
+                return;
+            }
+
+            const utterance = new SpeechSynthesisUtterance(chunks[chunkIndex]);
+            chunkIndex++;
+            utterance.lang = langConfig.locale;
+            utterance.rate = this.currentRate;
+
+            const matchedVoice = pickVoice();
+            if (matchedVoice) {
+                utterance.voice = matchedVoice;
+            }
+
+            utterance.onend = () => {
+                if (sessionId !== this.currentSessionId || !this.isPlaying) return;
+                speakNextChunk();
+            };
+
+            utterance.onerror = (event) => {
+                if (sessionId !== this.currentSessionId || !this.isPlaying) return;
+                // Ignore 'interrupted'/'canceled' when stop() cancels utterances
+                if (event.error === 'interrupted' || event.error === 'canceled') return;
+                this.isPlaying = false;
+                onError?.(new Error(event.error || 'Speech synthesis error'));
+            };
+
+            window.speechSynthesis.speak(utterance);
         };
 
-        window.speechSynthesis.speak(utterance);
+        speakNextChunk();
 
         return {
             pause: () => {
+                this.isPaused = true;
                 window.speechSynthesis.pause();
             },
             resume: () => {
+                this.isPaused = false;
                 window.speechSynthesis.resume();
             },
             stop: () => {
-                this.isPlaying = false;
-                window.speechSynthesis.cancel();
+                if (sessionId === this.currentSessionId) {
+                    this.currentSessionId++;
+                    this.isPlaying = false;
+                    this.isPaused = false;
+                    window.speechSynthesis.cancel();
+                }
             },
             setRate: (newRate: number) => {
                 this.currentRate = newRate;
-                // Rate change requires restarting on Web Speech API
+                // Applies automatically to subsequent chunks
             }
         };
     }

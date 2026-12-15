@@ -21,6 +21,7 @@ interface ModernLayoutProps {
     onRefresh: () => void;
     onOpenSettings: () => void;
     onOpenDailyNewsreel: () => void;
+    onOpenSourceDailyNewsreel?: (feedId: string) => void;
     onMarkAllAsRead: () => void;
     onToggleSaved: (article: Article) => void;
     onDeleteArticle: (article: Article) => void;
@@ -46,6 +47,7 @@ export default function ModernLayout({
     onRefresh,
     onOpenSettings,
     onOpenDailyNewsreel,
+    onOpenSourceDailyNewsreel,
     onMarkAllAsRead,
     onMarkFeedAsRead,
     onToggleSaved,
@@ -722,6 +724,18 @@ export default function ModernLayout({
                                             </p>
                                         </div>
                                         <div className="modern-feed-actions">
+                                            {onOpenSourceDailyNewsreel && (
+                                                <button
+                                                    className="modern-feed-action-btn"
+                                                    title="Daily Newsreel for this source"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        onOpenSourceDailyNewsreel(feed.id);
+                                                    }}
+                                                >
+                                                    <Newspaper size={16} />
+                                                </button>
+                                            )}
                                             {unreadCount > 0 && (
                                                 <button
                                                     className="modern-feed-action-btn"
@@ -791,6 +805,28 @@ export default function ModernLayout({
                                                 <ArrowLeft size={18} />
                                             </button>
                                             <span>{feeds.find(f => f.id === activeFeedId)?.title || 'Feed Articles'}</span>
+                                            {onOpenSourceDailyNewsreel && (
+                                                <button
+                                                    onClick={() => onOpenSourceDailyNewsreel(activeFeedId)}
+                                                    style={{
+                                                        background: 'rgba(99, 102, 241, 0.12)',
+                                                        border: '1px solid rgba(99, 102, 241, 0.35)',
+                                                        borderRadius: '16px',
+                                                        padding: '4px 10px',
+                                                        color: 'var(--accent-primary)',
+                                                        cursor: 'pointer',
+                                                        display: 'flex',
+                                                        alignItems: 'center',
+                                                        gap: '6px',
+                                                        fontSize: '12px',
+                                                        fontWeight: 600
+                                                    }}
+                                                    title="Daily Newsreel for this source"
+                                                >
+                                                    <Newspaper size={14} />
+                                                    <span>Newsreel</span>
+                                                </button>
+                                            )}
                                         </div>
                                     ) : null}
                                 </h2>

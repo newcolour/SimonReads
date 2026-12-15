@@ -308,3 +308,34 @@
 .regenerate-btn:hover {
     background: var(--bg-hover);
 }
+
+.podcast-options-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-bottom: 20px;
+}
+
+.podcast-option-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.podcast-option-field label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.podcast-option-field select {
+    padding: 10px 12px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    color: var(--text-primary);
+    font-size: 13px;
+    cursor: pointer;
+}

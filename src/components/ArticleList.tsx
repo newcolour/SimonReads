@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useMemo, memo } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDistanceToNow } from 'date-fns';
-import { Headphones, Video, ChevronLeft, Share2, Copy, Trash2, Globe, CheckCircle, Circle, Star, Eye, EyeOff, ListPlus, Check } from 'lucide-react';
+import { Headphones, Video, ChevronLeft, Share2, Copy, Trash2, Globe, CheckCircle, Circle, Star, Eye, EyeOff, ListPlus, Check, Newspaper } from 'lucide-react';
 import { Article, AppSettings } from '../types';
 import { useAudioPlayer } from '../contexts/AudioPlayerContext';
 import { generateHashtags } from '../summaryService';
@@ -278,6 +278,7 @@ interface ArticleListProps {
     onBack?: () => void;
     settings: AppSettings;
     isFeedSelected?: boolean;
+    onOpenFeedNewsreel?: () => void;
 }
 
 export default function ArticleList({
@@ -292,7 +293,8 @@ export default function ArticleList({
     title = 'All Articles',
     icon,
     settings,
-    isFeedSelected = false
+    isFeedSelected = false,
+    onOpenFeedNewsreel
 }: ArticleListProps) {
     const { addToQueue } = useAudioPlayer();
     // Get personality configuration
@@ -579,6 +581,16 @@ export default function ArticleList({
                                 <span className="unread-filter-count">{unreadCount}</span>
                             )}
                         </button>
+                        {isFeedSelected && onOpenFeedNewsreel && (
+                            <button
+                                className="unread-filter-btn feed-newsreel-btn"
+                                onClick={onOpenFeedNewsreel}
+                                title={`Daily Newsreel for ${title}`}
+                            >
+                                <Newspaper size={14} />
+                                <span className="unread-filter-label">Newsreel</span>
+                            </button>
+                        )}
                     </div>
 
                     {selectedArticleIds.size > 0 && (

@@ -3,54 +3,253 @@ import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { MD5 } from 'crypto-js';
 
 export async function fetchFeed(feed: Feed): Promise<Article[]> {
-    const { articles } = await fetchFeedDetails(feed.url, feed.id);
+    const { articles } = await fetchFeedDetails(feed.url, feed.id, { fallbackTitle: feed.title });
     return articles;
 }
 
-export async function fetchFeedDetails(url: string, feedId: string): Promise<{ title: string, articles: Article[] }> {
+export interface FetchFeedDetailsOptions {
+    allowDiscovery?: boolean;
+    fallbackTitle?: string;
+}
+
+async function fetchRawText(url: string): Promise<string> {
+    if (typeof window !== 'undefined' && (window as any).ipcRenderer) {
+        const result = await (window as any).ipcRenderer.invoke('fetch-url', url);
+        if (result?.success === false) {
+            throw new Error(result.error || 'Failed to fetch feed via IPC');
+        }
+        return (typeof result === 'string') ? result : (result?.content || '');
+    }
+
+    if (Capacitor.isNativePlatform()) {
+        const response = await CapacitorHttp.get({ url });
+        if (response.status >= 400) {
+            throw new Error(`Failed to fetch: ${response.status}`);
+        }
+        return typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+    }
+
+    const response = await fetch(url);
+    if (!response.ok) {
+        throw new Error(`Failed to fetch: ${response.status} ${response.statusText}`);
+    }
+    return await response.text();
+}
+
+function decodeHtmlText(html: string): string {
+    if (!html) return '';
+    try {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+        return (doc.body?.textContent || '').replace(/\s+/g, ' ').trim();
+    } catch {
+        return html.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+    }
+}
+
+function isWordPressPostsArray(json: unknown): json is any[] {
+    return (
+        Array.isArray(json) &&
+        json.length > 0 &&
+        typeof json[0] === 'object' &&
+        json[0] !== null &&
+        typeof json[0].link === 'string' &&
+        typeof json[0].title?.rendered === 'string'
+    );
+}
+
+function parseWordPressPosts(posts: any[], feedId: string, feedTitle: string): Article[] {
+    return posts.map((post: any) => {
+        const title = decodeHtmlText(post.title?.rendered || '') || 'Untitled';
+        const link = post.link || '';
+        const dateStr = post.date_gmt
+            ? (post.date_gmt.endsWith('Z') ? post.date_gmt : `${post.date_gmt}Z`)
+            : post.date;
+        const pubDate = dateStr ? new Date(dateStr) : undefined;
+        const creator = post.yoast_head_json?.author || post._embedded?.author?.[0]?.name || undefined;
+        const rawHtml = post.content?.rendered || post.excerpt?.rendered || '';
+        const content = cleanArticleHtml(rawHtml);
+        const excerptText = decodeHtmlText(post.excerpt?.rendered || '');
+        const contentSnippet = (excerptText || decodeHtmlText(content || '')).slice(0, 200);
+        const image =
+            post.yoast_head_json?.og_image?.[0]?.url ||
+            post._embedded?.['wp:featuredmedia']?.[0]?.source_url ||
+            post.jetpack_featured_media_url ||
+            undefined;
+
+        const uniqueString = (link || '') + (title || '');
+        const fallbackHash = MD5(uniqueString).toString();
+        const guid = post.id ? `${feedId}-wp-${post.id}` : `${feedId}-${fallbackHash}`;
+
+        return {
+            id: guid,
+            feedId,
+            feedTitle,
+            title,
+            link,
+            pubDate,
+            creator,
+            content,
+            contentSnippet,
+            image,
+            guid,
+            isRead: false,
+        };
+    });
+}
+
+function extractSiteTitle(doc: Document, url: string): string {
+    const ogSiteName = doc.querySelector('meta[property="og:site_name"]')?.getAttribute('content')?.trim();
+    if (ogSiteName) return ogSiteName;
+
+    const titleText = doc.querySelector('title')?.textContent?.trim();
+    if (titleText) return titleText;
+
+    try {
+        return new URL(url).hostname.replace(/^www\./i, '');
+    } catch {
+        return 'Untitled Feed';
+    }
+}
+
+async function discoverFeedFromHtml(
+    html: string,
+    pageUrl: string,
+    feedId: string
+): Promise<{ title: string; articles: Article[]; resolvedUrl?: string }> {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    const siteTitle = extractSiteTitle(doc, pageUrl);
+    const origin = new URL(pageUrl).origin;
+    const tried = new Set<string>([pageUrl]);
+
+    const tryCandidate = async (candidateUrl: string, fallbackTitle?: string) => {
+        let resolved = '';
+        try {
+            resolved = new URL(candidateUrl, pageUrl).toString();
+        } catch {
+            return null;
+        }
+        if (tried.has(resolved)) return null;
+        tried.add(resolved);
+
+        try {
+            return await fetchFeedDetails(resolved, feedId, {
+                allowDiscovery: false,
+                fallbackTitle,
+            });
+        } catch (err) {
+            console.log(`[FeedDiscovery] Candidate failed (${resolved}):`, err);
+            return null;
+        }
+    };
+
+    // Stage 1: HTML <link rel="alternate"> candidates (non-comments feeds prioritized first)
+    const linkElements = Array.from(
+        doc.querySelectorAll(
+            'link[type="application/rss+xml"], link[type="application/atom+xml"], link[type="application/feed+json"], link[rel="alternate"][type="application/json"]'
+        )
+    );
+
+    const alternateCandidates: { href: string; isComments: boolean }[] = [];
+    for (const el of linkElements) {
+        const href = el.getAttribute('href')?.trim();
+        if (!href) continue;
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        const titleAttr = (el.getAttribute('title') || '').toLowerCase();
+        if (type === 'application/json' && !href.toLowerCase().includes('feed') && !href.toLowerCase().endsWith('.json')) {
+            continue;
+        }
+        const isComments = /comment|commenti|commentaires|kommentare/i.test(`${href} ${titleAttr}`);
+        alternateCandidates.push({ href, isComments });
+    }
+
+    alternateCandidates.sort((a, b) => Number(a.isComments) - Number(b.isComments));
+
+    for (const candidate of alternateCandidates) {
+        const found = await tryCandidate(candidate.href, siteTitle);
+        if (found) return found;
+    }
+
+    // Stage 2: Standard common feed paths (for Next.js / SPA / headless sites omitting <link> tags)
+    const standardPaths = ['/feed/', '/rss.xml', '/feed.xml', '/atom.xml', '/rss', '/index.xml'];
+    for (const feedPath of standardPaths) {
+        const found = await tryCandidate(`${origin}${feedPath}`, siteTitle);
+        if (found) return found;
+    }
+
+    // Stage 3: WordPress REST API fallback (for WP sites whose RSS feeds are disabled)
+    const wpApiHref = doc.querySelector('link[rel="https://api.w.org/"]')?.getAttribute('href')?.trim();
+    const wpCandidates: string[] = [];
+    if (wpApiHref) {
+        try {
+            const wpRoot = new URL(wpApiHref, pageUrl).toString().replace(/\/+$/, '');
+            wpCandidates.push(`${wpRoot}/wp/v2/posts?per_page=20`);
+        } catch {
+            // Ignore malformed api.w.org href
+        }
+    }
+    wpCandidates.push(`${origin}/wp-json/wp/v2/posts?per_page=20`);
+
+    for (const wpUrl of wpCandidates) {
+        const found = await tryCandidate(wpUrl, siteTitle);
+        if (found) return found;
+    }
+
+    // Stage 4: Exhausted all structured feed discovery -> let caller offer Web Source fallback
+    throw new Error('NO_RSS_FOUND');
+}
+
+export async function fetchFeedDetails(
+    url: string,
+    feedId: string,
+    options?: FetchFeedDetailsOptions
+): Promise<{ title: string; articles: Article[]; resolvedUrl?: string }> {
+    const allowDiscovery = options?.allowDiscovery !== false;
+    const normalizedUrl = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
+
     try {
         // Auto-fix Reddit URLs
-        if (url.includes('reddit.com/r/') && !url.includes('.rss')) {
+        let targetUrl = normalizedUrl;
+        if (targetUrl.includes('reddit.com/r/') && !targetUrl.includes('.rss')) {
             try {
-                const u = new URL(url.startsWith('http') ? url : `https://${url}`);
+                const u = new URL(targetUrl);
                 // Remove trailing slash if present to avoid double slashes issues (though /r/sub/.rss works)
                 if (u.pathname.endsWith('/')) {
                     u.pathname = u.pathname.slice(0, -1);
                 }
                 u.pathname += '.rss';
-                url = u.toString();
+                targetUrl = u.toString();
             } catch (e) {
                 // Invalid URL, continue as is
             }
         }
 
+        const text = await fetchRawText(targetUrl);
 
-        let text = '';
-
-        // Use ipcRenderer if available (in Electron) to bypass CORS
-        if ((window as any).ipcRenderer) {
-            const result = await (window as any).ipcRenderer.invoke('fetch-url', url);
-            if (result.success === false) { // Check for explicit failure
-                throw new Error(result.error || 'Failed to fetch feed via IPC');
-            }
-            // Handle legacy return (string) for backward compat, or new object return
-            text = (typeof result === 'string') ? result : result.content;
-        } else if (Capacitor.isNativePlatform()) {
-            const response = await CapacitorHttp.get({ url: url });
-            text = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
-        } else {
-            // Fallback for non-Electron env (dev mode in browser?)
-            const response = await fetch(url);
-            text = await response.text();
-        }
-
-        // Try parsing as JSON first
+        // Try parsing as JSON first (JSON Feed or WordPress REST API posts)
         try {
             const json = JSON.parse(text);
-            if (json.version && json.version.startsWith('https://jsonfeed.org/version/')) {
+            if (json && json.version && typeof json.version === 'string' && json.version.startsWith('https://jsonfeed.org/version/')) {
+                const feedTitle = json.title || options?.fallbackTitle || 'Untitled Feed';
                 return {
-                    title: json.title || 'Untitled Feed',
-                    articles: parseJSONFeed(json, feedId, json.title || 'Untitled Feed')
+                    title: feedTitle,
+                    articles: parseJSONFeed(json, feedId, feedTitle),
+                    resolvedUrl: targetUrl
+                };
+            }
+            if (isWordPressPostsArray(json)) {
+                let fallbackHost = 'WordPress Feed';
+                try {
+                    fallbackHost = new URL(targetUrl).hostname.replace(/^www\./i, '');
+                } catch {
+                    // Ignore URL error
+                }
+                const feedTitle = options?.fallbackTitle || fallbackHost;
+                return {
+                    title: feedTitle,
+                    articles: parseWordPressPosts(json, feedId, feedTitle),
+                    resolvedUrl: targetUrl
                 };
             }
         } catch (e) {
@@ -63,16 +262,9 @@ export async function fetchFeedDetails(url: string, feedId: string): Promise<{ t
         // Check for parsing errors
         const parserError = xml.querySelector('parsererror');
         if (parserError) {
-            // If XML parsing failed, it might be HTML. Try content discovery.
-            const doc = parser.parseFromString(text, 'text/html');
-            const rssLink = doc.querySelector('link[type="application/rss+xml"]')?.getAttribute('href') ||
-                doc.querySelector('link[type="application/atom+xml"]')?.getAttribute('href');
-
-            if (rssLink) {
-                const resolvedUrl = new URL(rssLink, url).toString();
-                return fetchFeedDetails(resolvedUrl, feedId);
+            if (allowDiscovery) {
+                return await discoverFeedFromHtml(text, targetUrl, feedId);
             }
-
             console.error('XML Parsing Error:', parserError.textContent);
             throw new Error('NO_RSS_FOUND');
         }
@@ -82,16 +274,9 @@ export async function fetchFeedDetails(url: string, feedId: string): Promise<{ t
         const isAtom = xml.querySelector('feed') !== null;
 
         if (!isRss && !isAtom) {
-            // Even if valid XML, it might be an HTML page (XHTML). Check discovery again.
-            // (Or maybe it parsed as XML but is just HTML)
-            const doc = parser.parseFromString(text, 'text/html');
-            const rssLink = doc.querySelector('link[type="application/rss+xml"]')?.getAttribute('href') ||
-                doc.querySelector('link[type="application/atom+xml"]')?.getAttribute('href');
-            if (rssLink) {
-                const resolvedUrl = new URL(rssLink, url).toString();
-                return fetchFeedDetails(resolvedUrl, feedId);
+            if (allowDiscovery) {
+                return await discoverFeedFromHtml(text, targetUrl, feedId);
             }
-
             throw new Error('NO_RSS_FOUND');
         }
 
@@ -104,10 +289,10 @@ export async function fetchFeedDetails(url: string, feedId: string): Promise<{ t
             articles = parseRSSFeed(xml, feedId, title);
         }
 
-        return { title, articles };
+        return { title, articles, resolvedUrl: targetUrl };
 
     } catch (error) {
-        console.error(`Error fetching feed ${url}:`, error);
+        console.error(`Error fetching feed ${normalizedUrl}:`, error);
         throw error;
     }
 }

@@ -139,9 +139,14 @@ export function scoreAndSortArticles(articles: Article[]): Article[] {
  */
 export function buildSectionedNewsreelPrompt(
     articlesCount: number,
-    targetLanguage: string
+    targetLanguage: string,
+    sourceTitle?: string
 ): string {
-    return `You are an executive editor-in-chief compiling an authoritative, multi-section daily newspaper digest in ${targetLanguage}.
+    const editionIntro = sourceTitle
+        ? `You are an executive editor-in-chief compiling an authoritative, multi-section daily newspaper digest for "${sourceTitle}" in ${targetLanguage}.`
+        : `You are an executive editor-in-chief compiling an authoritative, multi-section daily newspaper digest in ${targetLanguage}.`;
+
+    return `${editionIntro}
 
 EDITORIAL ASSIGNMENT:
 Organize the following ${articlesCount} news stories into distinct, natural thematic SECTIONS based on the content of the stories (for example: "🏛️ Politics & World", "💻 Technology & Science", "📈 Business & Finance", "⚽ Sports", "🎭 Culture & Entertainment", "🌿 Health & Environment", "🔬 Science & Space").

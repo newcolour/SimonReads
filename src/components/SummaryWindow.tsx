@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import { AppSettings } from '../types';
 import { TTSService, TTSController } from '../services/ttsService';
 import { cleanTextForTTS } from '../utils/ttsCleanUtils';
+import { getLanguageConfig } from '../utils/languageUtils';
 import '../index.css'; // Import theme variables
 import './SummaryWindow.css';
 
@@ -252,7 +253,9 @@ export default function SummaryWindow() {
 
     const readWithCloudTTS = async (text: string) => {
         const settings = summaryData?.settings;
-        const language = settings?.readAloudLanguage || 'en';
+        const language = getLanguageConfig(
+            settings?.summaryLanguage || settings?.readAloudLanguage
+        ).code;
 
         // Use cross-platform TTS service
         const controller = await TTSService.speak({

@@ -199,10 +199,13 @@ ipcMain.handle('fetch-edge-tts', async (event, { text, voice, rate }) => {
     console.log('Edge-TTS: Executing command:', command);
 
     // Execute edge-tts command
-    await execAsync(command, { timeout: 30000 });
+    await execAsync(command, { timeout: 8000 });
 
     // Read the generated audio file
     const audioBuffer = await fs.promises.readFile(outputFile);
+    if (!audioBuffer || audioBuffer.length === 0) {
+      throw new Error('Edge-TTS produced an empty audio file');
+    }
     const base64Audio = audioBuffer.toString('base64');
 
     // Cleanup temp files
@@ -1189,6 +1192,166 @@ let win: BrowserWindow | null;
 // 🚧 Use ['ENV_NAME'] avoid vite:define plugin - Vite@2.x
 const VITE_DEV_SERVER_URL = process.env['VITE_DEV_SERVER_URL'];
 
+const AUTH_DOMAINS = [
+  'google.com',
+  'accounts.google.com',
+  'googleapis.com',
+  'facebook.com',
+  'fb.com',
+  'meta.com',
+  'apple.com',
+  'appleid.apple.com',
+  'microsoft.com',
+  'microsoftonline.com',
+  'live.com',
+  'github.com',
+  'twitter.com',
+  'x.com',
+  'linkedin.com',
+  'auth0.com',
+  'okta.com',
+  'clerk.com',
+  'clerk.accounts.dev',
+  'firebaseapp.com',
+  'web.app',
+  'piano.io',
+  'tinypass.com',
+  'zephr.com',
+  'pelcro.com',
+  'gigya.com',
+  'b2clogin.com',
+  'cognito',
+  'gedi.it',
+  'gedidigital.it',
+  'repubblica.it',
+  'corriere.it',
+  'rcs.it',
+  'nytimes.com',
+  'wsj.com',
+  'dowjones.com',
+  'theguardian.com',
+  'ft.com',
+  'economist.com',
+  'substack.com',
+  'medium.com',
+  'bloomberg.com',
+  'washingtonpost.com',
+  'ilsole24ore.com',
+];
+
+const AUTH_KEYWORDS = [
+  'login',
+  'signin',
+  'sign-in',
+  'signup',
+  'sign-up',
+  'auth',
+  'oauth',
+  'oidc',
+  'sso',
+  'saml',
+  'idp',
+  'federat',
+  'account',
+  'session',
+  'verification',
+  'challenge',
+  'consent',
+  'password',
+  'credential',
+  'authorize',
+  'callback',
+  'token',
+  'subscribe',
+  'register',
+  'connect',
+  'dialog',
+];
+
+const STANDARD_FRAME_NAMES = new Set(['', '_blank', '_self', '_top', '_parent']);
+
+function shouldAllowInAppPopup(details: Electron.HandlerDetails, isFromPopup: boolean): boolean {
+  if (isFromPopup) {
+    return true;
+  }
+
+  const lowerUrl = (details.url || '').trim().toLowerCase();
+  const features = (details.features || '').toLowerCase();
+  const frameName = (details.frameName || '').trim().toLowerCase();
+
+  if (lowerUrl === '' || lowerUrl.startsWith('about:blank')) {
+    return true;
+  }
+
+  if (
+    features.includes('width=') ||
+    features.includes('height=') ||
+    features.includes('popup') ||
+    features.includes('left=') ||
+    features.includes('top=') ||
+    features.includes('menubar=no') ||
+    features.includes('toolbar=no')
+  ) {
+    return true;
+  }
+
+  if (!STANDARD_FRAME_NAMES.has(frameName)) {
+    return true;
+  }
+
+  if (AUTH_DOMAINS.some(domain => lowerUrl.includes(domain))) {
+    return true;
+  }
+
+  if (AUTH_KEYWORDS.some(keyword => lowerUrl.includes(keyword))) {
+    return true;
+  }
+
+  return false;
+}
+
+function configurePopupSupport(contents: Electron.WebContents, isFromPopup: boolean) {
+  contents.setWindowOpenHandler((details) => {
+    const url = details.url || '';
+    console.log(`[Popup:${isFromPopup ? 'child' : 'webview'}] Window open request:`, {
+      url,
+      frameName: details.frameName,
+      features: details.features,
+    });
+
+    if (shouldAllowInAppPopup(details, isFromPopup)) {
+      console.log(`[Popup:${isFromPopup ? 'child' : 'webview'}] Allowing in-app popup:`, url || '(blank)');
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 600,
+          height: 700,
+          autoHideMenuBar: true,
+          skipTaskbar: false,
+          alwaysOnTop: false,
+          center: true,
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+          },
+        },
+      };
+    }
+
+    if (url.startsWith('http:') || url.startsWith('https:')) {
+      console.log(`[Popup:${isFromPopup ? 'child' : 'webview'}] Denying popup, opening external:`, url);
+      require('electron').shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  contents.on('did-create-window', (childWindow) => {
+    childWindow.setMenuBarVisibility(false);
+    configurePopupSupport(childWindow.webContents, true);
+  });
+}
+
 function createWindow() {
   // Create a minimal menu (this is required for basic keyboard shortcuts on macOS)
   const template: Electron.MenuItemConstructorOptions[] = [
@@ -1291,8 +1454,8 @@ function createWindow() {
     }
   }, 3000);
 
-  // Set a modern user agent for the session to avoid being blocked by sites (like Google Login)
-  const userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 SimonReads/1.0';
+  // Set a modern user agent for the session
+  const userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
   win.webContents.session.setUserAgent(userAgent);
 
   // Strip X-Frame-Options and CSP headers to allow embedding sites like omgubuntu
@@ -1318,7 +1481,7 @@ function createWindow() {
     });
   });
 
-  // Ad blocker - block requests to known ad/tracking domains
+  // Ad blocker - block requests to known ad/tracking domains (keeping social login SDKs unblocked)
   const adDomains = [
     'doubleclick.net',
     'googlesyndication.com',
@@ -1326,7 +1489,8 @@ function createWindow() {
     'google-analytics.com',
     'googletagmanager.com',
     'facebook.com/tr',
-    'facebook.net',
+    'connect.facebook.net/signals/',
+    'fbevents.js',
     'scorecardresearch.com',
     'outbrain.com',
     'taboola.com',
@@ -1348,7 +1512,6 @@ function createWindow() {
     'clicktale.com',
     'crazyegg.com',
     'zedo.com',
-    'advertising.com',
     'adroll.com',
     'serving-sys.com',
     'turn.com',
@@ -1366,59 +1529,18 @@ function createWindow() {
     callback({ cancel: shouldBlock });
   });
 
-  // Handle external links - open in default browser
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    const lowerUrl = url.toLowerCase();
+  // Handle popups from the main window
+  win.webContents.setWindowOpenHandler((details) => {
+    const url = details.url || '';
     console.log('Window open request:', url);
 
-    // List of domains that should be allowed to open in a new Electron window (popups)
-    // These are typically authentication providers
-    const authDomains = [
-      'google.com',
-      'facebook.com',
-      'apple.com',
-      'gedi.it',
-      'repubblica.it',
-      'microsoft.com',
-      'live.com',
-      'github.com',
-      'twitter.com',
-      'x.com',
-      'linkedin.com',
-      'accounts.google.com',
-      'appleid.apple.com',
-    ];
-
-    // Generic auth keywords
-    const authKeywords = [
-      'login',
-      'signin',
-      'sign-in',
-      'signup',
-      'sign-up',
-      'auth',
-      'oauth',
-      'sso',
-      'account',
-      'session',
-      'verification',
-      'challenge',
-      'consent',
-      'password',
-      'credential',
-      'subscribe' // Added for journal subscriptions
-    ];
-
-    const isAuthDomain = authDomains.some(domain => lowerUrl.includes(domain));
-    const isAuthKeyword = authKeywords.some(keyword => lowerUrl.includes(keyword));
-    const isAboutBlank = lowerUrl === 'about:blank';
-
-    // If it's an auth provider or looks like a login flow, allow it to open in a new guest window
-    if (isAuthDomain || isAuthKeyword || isAboutBlank) {
-      console.log('Allowing auth popup in-app:', url);
+    if (shouldAllowInAppPopup(details, false)) {
+      console.log('Allowing auth popup in-app:', url || '(blank)');
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
+          width: 600,
+          height: 700,
           autoHideMenuBar: true,
           skipTaskbar: false,
           alwaysOnTop: false,
@@ -1427,8 +1549,6 @@ function createWindow() {
             nodeIntegration: false,
             contextIsolation: true,
             sandbox: true,
-            nativeWindowOpen: true,
-            webSecurity: false
           }
         }
       };
@@ -1437,109 +1557,19 @@ function createWindow() {
     // If the URL starts with http/https, open in default browser
     if (url.startsWith('http:') || url.startsWith('https:')) {
       require('electron').shell.openExternal(url);
-      return { action: 'deny' }; // Prevent Electron from creating a new window
+      return { action: 'deny' };
     }
     return { action: 'allow' };
   });
 
-  // Handle webview popups (needed for Linux especially)
-  // This handles new-window events from <webview> tags
+  win.webContents.on('did-create-window', (childWindow) => {
+    childWindow.setMenuBarVisibility(false);
+    configurePopupSupport(childWindow.webContents, true);
+  });
+
+  // Configure popup support for every attached <webview> (and its nested popup windows)
   win.webContents.on('did-attach-webview', (_event, webviewContents) => {
-    // List of domains that should be allowed to open in a popup for authentication
-    const authProviders = [
-      'accounts.google.com',
-      'facebook.com/v',
-      'facebook.com/dialog',
-      'facebook.com/login',
-      'www.facebook.com',
-      'appleid.apple.com',
-      'p.repubblica.it',
-      'login.live.com',
-      'github.com/login/oauth',
-      'auth.',
-      'oauth.',
-      'signin.',
-      'login.',
-      'sso.'
-    ];
-
-    webviewContents.setWindowOpenHandler(({ url }) => {
-      const lowerUrl = url.toLowerCase();
-      console.log('[Webview] Window open request:', url);
-
-      // Broader authentication providers list
-      const authDomains = [
-        'google.com',
-        'facebook.com',
-        'apple.com',
-        'gedi.it',
-        'repubblica.it',
-        'microsoft.com',
-        'live.com',
-        'github.com',
-        'twitter.com',
-        'x.com',
-        'linkedin.com',
-        'accounts.google.com',
-        'appleid.apple.com',
-      ];
-
-      // Generic auth keywords
-      const authKeywords = [
-        'login',
-        'signin',
-        'sign-in',
-        'signup',
-        'sign-up',
-        'auth',
-        'oauth',
-        'sso',
-        'account',
-        'session',
-        'verification',
-        'challenge',
-        'consent',
-        'password',
-        'credential',
-        'subscribe' // Added for journal subscriptions
-      ];
-
-      const isAuthDomain = authDomains.some(domain => lowerUrl.includes(domain));
-      const isAuthKeyword = authKeywords.some(keyword => lowerUrl.includes(keyword));
-      const isAboutBlank = lowerUrl === 'about:blank';
-
-      // We should be permissive here because blocking a popup in a login flow breaks the whole flow
-      if (isAuthDomain || isAuthKeyword || isAboutBlank) {
-        console.log('[Webview] Allowing popup (auth/login detected):', url);
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            width: 600,
-            height: 700,
-            autoHideMenuBar: true,
-            skipTaskbar: false,
-            alwaysOnTop: false,
-            center: true,
-            webPreferences: {
-              nodeIntegration: false,
-              contextIsolation: true,
-              sandbox: true,
-              nativeWindowOpen: true,
-              webSecurity: false // sometimes needed for redirects in popups
-            }
-          }
-        };
-      }
-
-      // For genuinely external links (like "help" or "terms"), try to open in external browser
-      // But only if we are absolutely sure it's not part of a login flow. 
-      // Safe default for "social login" buttons is often to just let them open in a popup if consistent.
-      if (lowerUrl.startsWith('http')) {
-        console.log('[Webview] Denying popup, opening external:', url);
-        require('electron').shell.openExternal(url);
-      }
-      return { action: 'deny' };
-    });
+    configurePopupSupport(webviewContents, false);
   });
 
   // Test active push message to Renderer-process.

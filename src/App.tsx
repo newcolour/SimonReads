@@ -22,6 +22,7 @@ import { generateNewsreelInBackground, getNewsreelState, subscribeToNewsreel } f
 import { useAudioPlayer } from './contexts/AudioPlayerContext';
 import AskLibrary from './components/AskLibrary';
 import { applyFontSettings } from './utils/fontUtils';
+import { getLanguageConfig } from './utils/languageUtils';
 import './App.css';
 
 function App() {
@@ -33,6 +34,7 @@ function App() {
     const [selectedArticleIds, setSelectedArticleIds] = useState<Set<string>>(new Set());
     const [showNewsreel, setShowNewsreel] = useState(false);
     const [showDailyNewsreel, setShowDailyNewsreel] = useState(false);
+    const [dailyNewsreelFeedId, setDailyNewsreelFeedId] = useState<string | null>(null);
     const [settings, setSettings] = useState<AppSettings>({
         autoRefreshInterval: 0,
         retentionPeriod: 30,
@@ -45,6 +47,11 @@ function App() {
         summaryDepth: 'detailed',
         summaryPrompt: '',
         readAloudLanguage: 'en',
+        podcastStyle: 'summary',
+        podcastLength: 'medium',
+        podcastTone: 'neutral',
+        podcastLanguage: 'English',
+        podcastCustomPrompt: '',
         ttsProvider: 'free',
         aiProvider: 'gemini',
         dailyNewsreelTimeHorizon: 24,
@@ -108,24 +115,31 @@ function App() {
         error: string | null;
     }>({ isGenerating: false, progress: '', error: null });
     const [newsreelToast, setNewsreelToast] = useState<string | null>(null);
+    const toastFeedIdRef = useRef<string | null>(null);
 
     // Subscribe to newsreel service updates
     useEffect(() => {
-        const unsubscribe = subscribeToNewsreel((state) => {
-            setNewsreelStatus({
-                isGenerating: state.isGenerating,
-                progress: state.progress,
-                error: state.error
-            });
+        const unsubscribe = subscribeToNewsreel((state, scopeFeedId, scopeFeedTitle) => {
+            if (!scopeFeedId) {
+                setNewsreelStatus({
+                    isGenerating: state.isGenerating,
+                    progress: state.progress,
+                    error: state.error
+                });
+            }
 
             // Show toast notifications
             if (state.isGenerating && state.progress) {
+                toastFeedIdRef.current = scopeFeedId;
                 setNewsreelToast(`📰 ${state.progress}`);
             } else if (!state.isGenerating && state.summary) {
-                setNewsreelToast('✅ Newsreel ready! Click the newspaper icon to view.');
+                toastFeedIdRef.current = scopeFeedId;
+                const label = scopeFeedTitle ? `${scopeFeedTitle} Newsreel` : 'Newsreel';
+                setNewsreelToast(`✅ ${label} ready! Click to view.`);
                 // Auto-hide success toast after 5 seconds
                 setTimeout(() => setNewsreelToast(null), 5000);
             } else if (state.error) {
+                toastFeedIdRef.current = scopeFeedId;
                 setNewsreelToast(`❌ Newsreel failed: ${state.error}`);
                 setTimeout(() => setNewsreelToast(null), 5000);
             }
@@ -146,8 +160,11 @@ function App() {
                 setFeeds(asyncData.feeds);
                 setArticles(asyncData.articles);
 
-                // Merge saved settings with defaults
-                const s = asyncData.settings || {};
+                // Merge saved settings with defaults and harmonize language settings
+                const s: Partial<AppSettings> = asyncData.settings || {};
+                const harmonizedLang = getLanguageConfig(
+                    s.podcastLanguage || s.summaryLanguage || s.readAloudLanguage || 'English'
+                );
                 setSettings(prev => ({
                     ...prev, // Keep initial state defaults
                     ...s,    // Override with saved
@@ -156,12 +173,22 @@ function App() {
                     font: s.font || 'system-ui',
                     fontSize: s.fontSize || 'medium',
                     retentionPeriod: s.retentionPeriod ?? 30,
+                    summaryLanguage: harmonizedLang.name,
+                    podcastLanguage: harmonizedLang.name,
+                    readAloudLanguage: harmonizedLang.code,
+                    podcastStyle: s.podcastStyle ?? 'summary',
+                    podcastLength: s.podcastLength ?? 'medium',
+                    podcastTone: s.podcastTone ?? 'neutral',
+                    podcastCustomPrompt: s.podcastCustomPrompt ?? '',
                 }));
             } else {
                 // Fallback to sync (Web / Error)
                 const savedFeeds = storage.getFeeds();
                 const savedArticles = storage.getArticles();
                 const savedSettings = storage.getSettings();
+                const harmonizedLang = getLanguageConfig(
+                    savedSettings.podcastLanguage || savedSettings.summaryLanguage || savedSettings.readAloudLanguage || 'English'
+                );
 
                 setFeeds(savedFeeds);
                 setArticles(savedArticles);
@@ -175,11 +202,16 @@ function App() {
                     geminiModel: savedSettings.geminiModel || 'gemini-2.5-flash',
                     openaiApiKey: savedSettings.openaiApiKey || '',
                     summaryTone: savedSettings.summaryTone ?? 'neutral',
-                    summaryLanguage: savedSettings.summaryLanguage ?? 'English',
+                    summaryLanguage: harmonizedLang.name,
                     summaryLength: savedSettings.summaryLength ?? 'medium',
                     summaryDepth: savedSettings.summaryDepth ?? 'detailed',
                     summaryPrompt: savedSettings.summaryPrompt ?? '',
-                    readAloudLanguage: savedSettings.readAloudLanguage ?? 'en',
+                    readAloudLanguage: harmonizedLang.code,
+                    podcastStyle: savedSettings.podcastStyle ?? 'summary',
+                    podcastLength: savedSettings.podcastLength ?? 'medium',
+                    podcastTone: savedSettings.podcastTone ?? 'neutral',
+                    podcastLanguage: harmonizedLang.name,
+                    podcastCustomPrompt: savedSettings.podcastCustomPrompt ?? '',
                     ttsProvider: savedSettings.ttsProvider ?? 'free',
                     aiProvider: savedSettings.aiProvider || 'gemini',
                     dailyNewsreelTimeHorizon: savedSettings.dailyNewsreelTimeHorizon ?? 24,
@@ -601,9 +633,10 @@ function App() {
         }
     }, [articles.length]);
 
-    // Newsreel Status Monitoring
+    // Newsreel Status Monitoring (global toolbar status)
     useEffect(() => {
-        const updateStatus = (state: any) => {
+        const updateStatus = (state: any, scopeFeedId?: string | null) => {
+            if (scopeFeedId) return;
             console.log('📰 Newsreel state update:', { isGenerating: state.isGenerating, hasSummary: !!state.summary, progress: state.progress, generatedAt: state.generatedAt });
 
             setIsNewsreelGenerating(state.isGenerating);
@@ -619,7 +652,7 @@ function App() {
         };
 
         const unsubscribe = subscribeToNewsreel(updateStatus);
-        updateStatus(getNewsreelState());
+        updateStatus(getNewsreelState(null), null);
 
         return unsubscribe;
     }, []);
@@ -1042,15 +1075,29 @@ function App() {
         }
 
         try {
+            const newFeedId = crypto.randomUUID();
             // Use rssService to fetch and validate feed details
-            const { title, articles: feedArticles } = await fetchFeedDetails(url, crypto.randomUUID());
+            const { title, articles: feedArticles, resolvedUrl } = await fetchFeedDetails(url, newFeedId);
+            const finalUrl = resolvedUrl || url;
+
+            if (feeds.some(f => f.url.trim().toLowerCase() === finalUrl.trim().toLowerCase())) {
+                alert('This feed is already in your list.');
+                throw new Error('Duplicate feed');
+            }
+
+            let iconUrl: string | undefined;
+            try {
+                iconUrl = await fetchFeedIcon(new URL(url).origin);
+            } catch {
+                iconUrl = await fetchFeedIcon(finalUrl);
+            }
 
             const newFeed: Feed = {
-                id: crypto.randomUUID(),
+                id: newFeedId,
                 title: title || 'Untitled Feed',
-                url,
+                url: finalUrl,
                 type: 'rss',
-                icon: await fetchFeedIcon(url)
+                icon: iconUrl
             };
 
             setFeeds(prev => [...prev, newFeed]);
@@ -1417,7 +1464,32 @@ function App() {
         }
     };
 
+    const getDailyNewsreelArticles = useCallback((targetFeedId: string | null): Article[] => {
+        const textArticles = articles.filter(a => {
+            if (a.mediaType === 'audio' || a.mediaType === 'video') return false;
+            if (targetFeedId && a.feedId !== targetFeedId) return false;
+            return true;
+        });
+
+        const recentArticles = textArticles.filter(a => {
+            if (!a.pubDate) return false;
+            const hoursAgo = (Date.now() - new Date(a.pubDate).getTime()) / (1000 * 60 * 60);
+            return hoursAgo <= settings.dailyNewsreelTimeHorizon;
+        });
+
+        if (recentArticles.length > 0 || !targetFeedId) {
+            return recentArticles;
+        }
+
+        // Fallback for single-source newsreel if the source hasn't published within the horizon
+        return [...textArticles]
+            .sort((a, b) => new Date(b.pubDate || 0).getTime() - new Date(a.pubDate || 0).getTime())
+            .slice(0, 15);
+    }, [articles, settings.dailyNewsreelTimeHorizon]);
+
     const handleOpenDailyNewsreel = () => {
+        setDailyNewsreelFeedId(null);
+
         if (isNewsreelReady) {
             setShowNewsreel(false);
             setMobileView('article');
@@ -1430,14 +1502,26 @@ function App() {
             return;
         }
 
-        const dailyArticles = articles.filter(a => {
-            const pubDate = a.pubDate ? new Date(a.pubDate) : new Date();
-            const hoursAgo = (Date.now() - pubDate.getTime()) / (1000 * 60 * 60);
-            return hoursAgo <= settings.dailyNewsreelTimeHorizon && a.mediaType !== 'audio' && a.mediaType !== 'video';
-        });
+        const dailyArticles = getDailyNewsreelArticles(null);
 
-        generateNewsreelInBackground(dailyArticles, settings, true);
+        generateNewsreelInBackground(dailyArticles, settings, true, false, null);
         alert("Newsreel is being generated in the background. A notification will appear when it's ready.");
+    };
+
+    const handleOpenSourceDailyNewsreel = (feedId: string) => {
+        const feed = feeds.find(f => f.id === feedId);
+        const sourceArticles = getDailyNewsreelArticles(feedId);
+        const state = getNewsreelState(feedId);
+
+        if (sourceArticles.length === 0 && !state.summary && !state.isGenerating) {
+            alert(`No articles found for "${feed?.title || 'this source'}" to summarize.`);
+            return;
+        }
+
+        setDailyNewsreelFeedId(feedId);
+        setShowNewsreel(false);
+        setMobileView('article');
+        setShowDailyNewsreel(true);
     };
 
     const handleCloseDailyNewsreel = () => {
@@ -1541,6 +1625,7 @@ function App() {
                         onRefresh={handleRefresh}
                         onOpenSettings={() => openSettingsRef.current?.()}
                         onOpenDailyNewsreel={handleOpenDailyNewsreel}
+                        onOpenSourceDailyNewsreel={handleOpenSourceDailyNewsreel}
                         onMarkAllAsRead={handleMarkAllAsRead}
                         onMarkFeedAsRead={handleMarkFeedAsRead}
                         onToggleSaved={(article) => handleToggleSaved(article.id)}
@@ -1559,16 +1644,14 @@ function App() {
                     {showDailyNewsreel && (
                         <div style={{ position: 'fixed', inset: 0, zIndex: 2000, background: 'var(--bg-primary)' }}>
                             <Newsreel
-                                articles={articles.filter(a => {
-                                    if (a.mediaType === 'audio' || a.mediaType === 'video') return false;
-                                    if (!a.pubDate) return false;
-                                    const hoursAgo = (Date.now() - new Date(a.pubDate).getTime()) / (1000 * 60 * 60);
-                                    return hoursAgo <= settings.dailyNewsreelTimeHorizon;
-                                })}
+                                articles={getDailyNewsreelArticles(dailyNewsreelFeedId)}
                                 settings={settings}
                                 onClose={handleCloseDailyNewsreel}
                                 onArticleClick={handleArticleClick}
                                 isDailyNewsreel={true}
+                                sourceFeed={dailyNewsreelFeedId ? feeds.find(f => f.id === dailyNewsreelFeedId) || null : null}
+                                feeds={feeds}
+                                onSelectSourceFeed={(newFeedId) => setDailyNewsreelFeedId(newFeedId)}
                             />
                         </div>
                     )}
@@ -1615,6 +1698,7 @@ function App() {
                                 isRefreshing={isRefreshing}
                                 onOpenSettings={() => openSettingsRef.current?.()}
                                 onOpenDailyNewsreel={handleOpenDailyNewsreel}
+                                onOpenSourceDailyNewsreel={handleOpenSourceDailyNewsreel}
                                 onOpenAskLibrary={() => setShowAskLibrary(true)}
                                 onOpenDriveMode={openDriveMode}
                             />
@@ -1638,6 +1722,7 @@ function App() {
                                 onBack={() => setMobileView('feeds')}
                                 settings={settings}
                                 isFeedSelected={!!selectedFeedId && selectedFeedId !== 'read' && selectedFeedId !== 'saved'}
+                                onOpenFeedNewsreel={selectedFeedId && selectedFeedId !== 'read' && selectedFeedId !== 'saved' ? () => handleOpenSourceDailyNewsreel(selectedFeedId) : undefined}
                             />
                         </div>
 
@@ -1648,14 +1733,7 @@ function App() {
                         <div style={{ flex: 1, minWidth: 0 }}>
                             {showDailyNewsreel ? (
                                 <Newsreel
-                                    articles={articles.filter(a => {
-                                        // Exclude podcasts (audio/video) from newsreel
-                                        if (a.mediaType === 'audio' || a.mediaType === 'video') return false;
-
-                                        if (!a.pubDate) return false;
-                                        const hoursAgo = (Date.now() - new Date(a.pubDate).getTime()) / (1000 * 60 * 60);
-                                        return hoursAgo <= settings.dailyNewsreelTimeHorizon;
-                                    })}
+                                    articles={getDailyNewsreelArticles(dailyNewsreelFeedId)}
                                     settings={settings}
                                     onClose={() => {
                                         setShowDailyNewsreel(false);
@@ -1663,6 +1741,9 @@ function App() {
                                     }}
                                     onArticleClick={handleArticleClick}
                                     isDailyNewsreel={true}
+                                    sourceFeed={dailyNewsreelFeedId ? feeds.find(f => f.id === dailyNewsreelFeedId) || null : null}
+                                    feeds={feeds}
+                                    onSelectSourceFeed={(newFeedId) => setDailyNewsreelFeedId(newFeedId)}
                                 />
                             ) : showNewsreel ? (
                                 <Newsreel
@@ -1691,11 +1772,16 @@ function App() {
                     {showWelcomeTour && <WelcomeTour onComplete={handleWelcomeTourComplete} onSelectFirstArticle={handleSelectFirstArticleForTour} />}
 
                     {/* Newsreel background generation toast notification */}
-                    {newsreelToast && (
+                    {newsreelToast && (() => {
+                        const toastScopeState = getNewsreelState(toastFeedIdRef.current);
+                        return (
                         <div
                             className="newsreel-toast"
                             onClick={() => {
-                                if (!newsreelStatus.isGenerating && getNewsreelState().summary) {
+                                const targetFeedId = toastFeedIdRef.current;
+                                const targetState = getNewsreelState(targetFeedId);
+                                if (!targetState.isGenerating && targetState.summary) {
+                                    setDailyNewsreelFeedId(targetFeedId);
                                     setShowDailyNewsreel(true);
                                     setNewsreelToast(null);
                                 }
@@ -1711,7 +1797,7 @@ function App() {
                                 borderRadius: '8px',
                                 boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
                                 zIndex: 9999,
-                                cursor: newsreelStatus.isGenerating ? 'default' : 'pointer',
+                                cursor: toastScopeState.isGenerating ? 'default' : 'pointer',
                                 fontSize: '14px',
                                 fontWeight: 500,
                                 display: 'flex',
@@ -1719,7 +1805,7 @@ function App() {
                                 gap: '8px'
                             }}
                         >
-                            {newsreelStatus.isGenerating && (
+                            {toastScopeState.isGenerating && (
                                 <span className="spinner" style={{
                                     width: '16px',
                                     height: '16px',
@@ -1731,7 +1817,8 @@ function App() {
                             )}
                             {newsreelToast}
                         </div>
-                    )}
+                        );
+                    })()}
                 </div>
             )}
 

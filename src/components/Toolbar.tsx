@@ -7,6 +7,7 @@ import { downloadArticlesAsEpub } from '../services/epubService';
 import PersonalitySelector from './PersonalitySelector';
 import { safeFetch } from '../utils/fetchUtils';
 import { applyFontSettings } from '../utils/fontUtils';
+import { SUPPORTED_LANGUAGES, getLanguageConfig } from '../utils/languageUtils';
 import './Toolbar.css';
 
 import HelpSection from './HelpSection';
@@ -79,8 +80,26 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
 
     // Expose the openSettings function to parent
     const openSettings = () => {
-        setTempSettings(settings);
+        const harmonizedLang = getLanguageConfig(
+            settings.podcastLanguage || settings.summaryLanguage || settings.readAloudLanguage || 'English'
+        );
+        setTempSettings({
+            ...settings,
+            summaryLanguage: harmonizedLang.name,
+            podcastLanguage: harmonizedLang.name,
+            readAloudLanguage: harmonizedLang.code,
+        });
         setShowSettings(true);
+    };
+
+    const handleHarmonizedLanguageChange = (langOrCode: string) => {
+        const cfg = getLanguageConfig(langOrCode);
+        setTempSettings(prev => ({
+            ...prev,
+            summaryLanguage: cfg.name,
+            podcastLanguage: cfg.name,
+            readAloudLanguage: cfg.code,
+        }));
     };
 
     const handleCloseSettings = () => {
@@ -966,20 +985,14 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                             <div className="setting-group">
                                 <label>Language</label>
                                 <select
-                                    value={tempSettings.summaryLanguage || 'English'}
-                                    onChange={e => setTempSettings({ ...tempSettings, summaryLanguage: e.target.value })}
+                                    value={getLanguageConfig(tempSettings.summaryLanguage || tempSettings.readAloudLanguage).name}
+                                    onChange={e => handleHarmonizedLanguageChange(e.target.value)}
                                 >
-                                    <option value="English">English</option>
-                                    <option value="Italian">Italian</option>
-                                    <option value="Spanish">Spanish</option>
-                                    <option value="French">French</option>
-                                    <option value="German">German</option>
-                                    <option value="Portuguese">Portuguese</option>
-                                    <option value="Dutch">Dutch</option>
-                                    <option value="Russian">Russian</option>
-                                    <option value="Chinese">Chinese</option>
-                                    <option value="Japanese">Japanese</option>
+                                    {SUPPORTED_LANGUAGES.map(lang => (
+                                        <option key={lang.code} value={lang.name}>{lang.name}</option>
+                                    ))}
                                 </select>
+                                <p className="setting-hint">Synchronized across AI Summary, AI Podcast, and Voice &amp; Speech</p>
                             </div>
 
                             <div className="setting-group">
@@ -1045,6 +1058,71 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                             </div>
 
                             <div className="setting-divider"></div>
+                            <h3 style={{ fontSize: '14px', marginBottom: '12px', color: 'var(--text-primary)' }}>AI Podcast Preferences</h3>
+
+                            <div className="setting-group">
+                                <label>Default Style</label>
+                                <select
+                                    value={tempSettings.podcastStyle || 'summary'}
+                                    onChange={e => setTempSettings({ ...tempSettings, podcastStyle: e.target.value as any })}
+                                >
+                                    <option value="summary">Solo Summary (Single Narrator)</option>
+                                    <option value="discussion">Two-Host Discussion (Alex &amp; Jordan)</option>
+                                    <option value="news-brief">News Brief (Anchor Style)</option>
+                                </select>
+                            </div>
+
+                            <div className="setting-group">
+                                <label>Length</label>
+                                <select
+                                    value={tempSettings.podcastLength || 'medium'}
+                                    onChange={e => setTempSettings({ ...tempSettings, podcastLength: e.target.value as any })}
+                                >
+                                    <option value="short">Short (~1-2 min)</option>
+                                    <option value="medium">Medium (~3-4 min)</option>
+                                    <option value="long">Long (~5-7 min)</option>
+                                </select>
+                            </div>
+
+                            <div className="setting-group">
+                                <label>Tone</label>
+                                <select
+                                    value={tempSettings.podcastTone || tempSettings.summaryTone || 'neutral'}
+                                    onChange={e => setTempSettings({ ...tempSettings, podcastTone: e.target.value as any })}
+                                >
+                                    <option value="neutral">Neutral</option>
+                                    <option value="formal">Formal</option>
+                                    <option value="witty">Witty</option>
+                                    <option value="critical">Critical</option>
+                                    <option value="eli5">Explain Like I'm 5</option>
+                                </select>
+                            </div>
+
+                            <div className="setting-group">
+                                <label>Language</label>
+                                <select
+                                    value={getLanguageConfig(tempSettings.podcastLanguage || tempSettings.summaryLanguage || tempSettings.readAloudLanguage).name}
+                                    onChange={e => handleHarmonizedLanguageChange(e.target.value)}
+                                >
+                                    {SUPPORTED_LANGUAGES.map(lang => (
+                                        <option key={lang.code} value={lang.name}>{lang.name}</option>
+                                    ))}
+                                </select>
+                                <p className="setting-hint">Synchronized with Voice &amp; Speech and AI Summary language so the voice always matches the script</p>
+                            </div>
+
+                            <div className="setting-group">
+                                <label>Custom Instructions</label>
+                                <textarea
+                                    value={tempSettings.podcastCustomPrompt || ''}
+                                    onChange={e => setTempSettings({ ...tempSettings, podcastCustomPrompt: e.target.value })}
+                                    placeholder="Any specific instructions for podcast scripts..."
+                                    className="api-key-input"
+                                    style={{ minHeight: '60px', resize: 'vertical', fontFamily: 'inherit' }}
+                                />
+                            </div>
+
+                            <div className="setting-divider"></div>
                             <h3 style={{ fontSize: '14px', marginBottom: '12px', color: 'var(--text-primary)' }}>Voice & Speech</h3>
 
                             <div className="setting-group">
@@ -1067,21 +1145,14 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                             <div className="setting-group">
                                 <label>Language</label>
                                 <select
-                                    value={tempSettings.readAloudLanguage || 'en'}
-                                    onChange={e => setTempSettings({ ...tempSettings, readAloudLanguage: e.target.value })}
+                                    value={getLanguageConfig(tempSettings.readAloudLanguage || tempSettings.podcastLanguage || tempSettings.summaryLanguage).code}
+                                    onChange={e => handleHarmonizedLanguageChange(e.target.value)}
                                 >
-                                    <option value="en">English</option>
-                                    <option value="it">Italian</option>
-                                    <option value="es">Spanish</option>
-                                    <option value="fr">French</option>
-                                    <option value="de">German</option>
-                                    <option value="pt">Portuguese</option>
-                                    <option value="nl">Dutch</option>
-                                    <option value="ru">Russian</option>
-                                    <option value="zh">Chinese</option>
-                                    <option value="ja">Japanese</option>
+                                    {SUPPORTED_LANGUAGES.map(lang => (
+                                        <option key={lang.code} value={lang.code}>{lang.name}</option>
+                                    ))}
                                 </select>
-                                <p className="setting-hint">Language for cloud TTS (when using Free Cloud voice engine)</p>
+                                <p className="setting-hint">Synchronized with AI Podcast &amp; Summary language so TTS voices always match the spoken script</p>
                             </div>
 
                             <div className="setting-divider"></div>

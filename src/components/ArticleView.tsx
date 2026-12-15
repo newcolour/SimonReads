@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
-import { Loader, LogIn, X, Trash2, Globe, BookOpen, Brain, MessageCircle, Star, Volume2, Play, ArrowUp, Timer, Zap, Share2, Layers, Shield, Mic, Bug, ListPlus, Check } from 'lucide-react';
+import { Loader, LogIn, X, Trash2, Globe, BookOpen, Brain, MessageCircle, Star, Volume2, Play, Pause, SkipBack, SkipForward, ArrowUp, Timer, Zap, Share2, Layers, Shield, Mic, Bug, ListPlus, Check } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import DOMPurify from 'dompurify';
@@ -14,6 +14,10 @@ import Chat from './Chat';
 import PodcastPlayer from './PodcastPlayer';
 import { openExternalUrl, isElectron, isAndroid } from '../utils/platform';
 import { getPublicationColors, applyPublicationColors } from '../utils/publicationColors';
+import { TTSService, TTSController } from '../services/ttsService';
+import { extractReaderSegmentsForTTS, isLeafProseElement, READER_PROSE_SELECTOR, ReaderTTSSegment } from '../utils/ttsCleanUtils';
+import { detectLanguageFromText, SUPPORTED_LANGUAGES } from '../utils/languageUtils';
+import { safeFetch } from '../utils/fetchUtils';
 import { ReadingPositionService } from '../services/readingPositionService';
 import { ReadingStatsService } from '../services/readingStatsService';
 import RedditComments from './RedditComments';
@@ -145,6 +149,76 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
     // AI Podcast state
     const [showAIPodcast, setShowAIPodcast] = useState(false);
 
+    // Reader View Read Aloud state & refs
+    const [isReadingAloud, setIsReadingAloud] = useState(false);
+    const [isReadAloudPaused, setIsReadAloudPaused] = useState(false);
+    const [readAloudRate, setReadAloudRate] = useState(1.0);
+    const [readAloudLanguage, setReadAloudLanguage] = useState('en');
+    const [readAloudParagraphs, setReadAloudParagraphs] = useState<string[]>([]);
+    const [currentParagraphIndex, setCurrentParagraphIndex] = useState(0);
+    const [readAloudError, setReadAloudError] = useState<string | null>(null);
+
+    const readAloudSessionRef = useRef(0);
+    const readAloudRateRef = useRef(1.0);
+    const readAloudLanguageRef = useRef('en');
+    const readAloudSegmentsRef = useRef<ReaderTTSSegment[]>([]);
+    const currentParagraphIndexRef = useRef(0);
+    const ttsControllerRef = useRef<TTSController | null>(null);
+    const readAloudAudioRef = useRef<HTMLAudioElement | null>(null);
+    const readAloudErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const clearReadAloudHighlight = () => {
+        document.querySelectorAll('.reader-view .tts-reading-highlight').forEach(el => {
+            el.classList.remove('tts-reading-highlight');
+        });
+    };
+
+    const highlightParagraph = (segmentIndex: number) => {
+        clearReadAloudHighlight();
+        const segment = readAloudSegmentsRef.current[segmentIndex];
+        if (!segment) return;
+
+        let target: Element | null = null;
+        if (segment.blockIndex === -1) {
+            target = document.querySelector('.reader-view .article-view-title');
+        } else if (segment.blockIndex >= 0) {
+            const blocks = Array.from(
+                document.querySelectorAll(`.reader-view .article-content ${READER_PROSE_SELECTOR}`)
+            ).filter(el => !el.closest('figcaption') && isLeafProseElement(el));
+            target = blocks[segment.blockIndex] || null;
+        }
+
+        if (target) {
+            target.classList.add('tts-reading-highlight');
+            target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    };
+
+    const stopReadAloud = (preserveError: boolean = false) => {
+        readAloudSessionRef.current++;
+        if (ttsControllerRef.current) {
+            try {
+                ttsControllerRef.current.stop();
+            } catch {
+                // Ignore stop errors
+            }
+            ttsControllerRef.current = null;
+        }
+        if (readAloudAudioRef.current) {
+            readAloudAudioRef.current.pause();
+            readAloudAudioRef.current = null;
+        }
+        TTSService.stopCurrent();
+        clearReadAloudHighlight();
+        setIsReadingAloud(false);
+        setIsReadAloudPaused(false);
+        setCurrentParagraphIndex(0);
+        currentParagraphIndexRef.current = 0;
+        if (!preserveError) {
+            setReadAloudError(null);
+        }
+    };
+
     // Debounce timer ref for saving position
     const savePositionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -158,6 +232,7 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
             setSummary(null);
             setSummaryError(null);
             setCurrentArticleId(article.id);
+            stopReadAloud();
 
             // Start tracking reading stats
             ReadingStatsService.startReading(article.id);
@@ -187,9 +262,20 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
         }
     }, [article?.id, article?.link, article?.feedId]);
 
-    // Finish reading stats on unmount
+    // Finish reading stats and stop read-aloud on unmount
     useEffect(() => {
         return () => {
+            if (readAloudErrorTimerRef.current) {
+                clearTimeout(readAloudErrorTimerRef.current);
+            }
+            readAloudSessionRef.current++;
+            ttsControllerRef.current?.stop();
+            ttsControllerRef.current = null;
+            if (readAloudAudioRef.current) {
+                readAloudAudioRef.current.pause();
+                readAloudAudioRef.current = null;
+            }
+            TTSService.stopCurrent();
             if (article?.id) {
                 ReadingStatsService.finishReading(article.id, article.feedId);
             }
@@ -1413,6 +1499,284 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
         })
         : '';
 
+    const showTransientReadAloudError = (message: string) => {
+        if (readAloudErrorTimerRef.current) {
+            clearTimeout(readAloudErrorTimerRef.current);
+        }
+        setReadAloudError(message);
+        readAloudErrorTimerRef.current = setTimeout(() => {
+            setReadAloudError(null);
+        }, 5000);
+    };
+
+    const speakParagraphAt = async (startIndex: number, paragraphs: string[], langCode: string) => {
+        const sessionId = ++readAloudSessionRef.current;
+
+        if (ttsControllerRef.current) {
+            try {
+                ttsControllerRef.current.stop();
+            } catch {
+                // Ignore stop errors
+            }
+            ttsControllerRef.current = null;
+        }
+        if (readAloudAudioRef.current) {
+            readAloudAudioRef.current.pause();
+            readAloudAudioRef.current = null;
+        }
+        await TTSService.stopCurrent();
+
+        if (sessionId !== readAloudSessionRef.current) return;
+
+        try {
+            const useOpenAI = settings.ttsProvider === 'openai' && Boolean(settings.openaiApiKey);
+            const useSystemVoice = settings.ttsProvider === 'system';
+
+            for (let i = startIndex; i < paragraphs.length; i++) {
+                if (sessionId !== readAloudSessionRef.current) return;
+
+                currentParagraphIndexRef.current = i;
+                setCurrentParagraphIndex(i);
+                requestAnimationFrame(() => {
+                    if (sessionId === readAloudSessionRef.current) {
+                        highlightParagraph(i);
+                    }
+                });
+
+                const text = paragraphs[i];
+
+                if (useOpenAI) {
+                    const response = await safeFetch('https://api.openai.com/v1/audio/speech', {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': `Bearer ${settings.openaiApiKey}`,
+                            'Content-Type': 'application/json'
+                        },
+                        body: JSON.stringify({
+                            model: 'tts-1',
+                            voice: 'nova',
+                            input: text
+                        })
+                    });
+
+                    if (sessionId !== readAloudSessionRef.current) return;
+                    if (!response.ok) {
+                        throw new Error(`OpenAI TTS failed (${response.status})`);
+                    }
+
+                    const blob = await response.blob();
+                    if (sessionId !== readAloudSessionRef.current) return;
+
+                    const audioUrl = URL.createObjectURL(blob);
+                    await new Promise<void>((resolve, reject) => {
+                        if (sessionId !== readAloudSessionRef.current) {
+                            URL.revokeObjectURL(audioUrl);
+                            resolve();
+                            return;
+                        }
+
+                        const audio = new Audio(audioUrl);
+                        audio.playbackRate = readAloudRateRef.current;
+                        readAloudAudioRef.current = audio;
+
+                        ttsControllerRef.current = {
+                            pause: () => audio.pause(),
+                            resume: () => audio.play().catch(e => console.warn('Audio resume error:', e)),
+                            stop: () => {
+                                audio.pause();
+                                if (readAloudAudioRef.current === audio) {
+                                    readAloudAudioRef.current = null;
+                                }
+                                URL.revokeObjectURL(audioUrl);
+                                resolve();
+                            },
+                            setRate: (newRate: number) => {
+                                audio.playbackRate = newRate;
+                            }
+                        };
+
+                        audio.onended = () => {
+                            if (readAloudAudioRef.current === audio) {
+                                readAloudAudioRef.current = null;
+                            }
+                            ttsControllerRef.current = null;
+                            URL.revokeObjectURL(audioUrl);
+                            resolve();
+                        };
+
+                        audio.onerror = () => {
+                            if (readAloudAudioRef.current === audio) {
+                                readAloudAudioRef.current = null;
+                            }
+                            ttsControllerRef.current = null;
+                            URL.revokeObjectURL(audioUrl);
+                            if (sessionId !== readAloudSessionRef.current) {
+                                resolve();
+                            } else {
+                                reject(new Error('OpenAI audio playback failed'));
+                            }
+                        };
+
+                        audio.play().catch((err) => {
+                            if (readAloudAudioRef.current === audio) {
+                                readAloudAudioRef.current = null;
+                            }
+                            ttsControllerRef.current = null;
+                            URL.revokeObjectURL(audioUrl);
+                            if (sessionId !== readAloudSessionRef.current) {
+                                resolve();
+                            } else {
+                                reject(err instanceof Error ? err : new Error('Failed to start audio playback'));
+                            }
+                        });
+                    });
+                } else {
+                    await new Promise<void>((resolve, reject) => {
+                        if (sessionId !== readAloudSessionRef.current) {
+                            resolve();
+                            return;
+                        }
+
+                        TTSService.speak({
+                            text,
+                            language: langCode,
+                            playbackRate: readAloudRateRef.current,
+                            useSystemVoice,
+                            onEnd: () => {
+                                ttsControllerRef.current = null;
+                                resolve();
+                            },
+                            onError: (err) => {
+                                ttsControllerRef.current = null;
+                                if (sessionId !== readAloudSessionRef.current) {
+                                    resolve();
+                                } else {
+                                    reject(err);
+                                }
+                            }
+                        }).then(controller => {
+                            if (sessionId !== readAloudSessionRef.current) {
+                                controller.stop();
+                                resolve();
+                                return;
+                            }
+                            ttsControllerRef.current = controller;
+                        }).catch(err => {
+                            if (sessionId !== readAloudSessionRef.current) {
+                                resolve();
+                            } else {
+                                reject(err instanceof Error ? err : new Error(String(err)));
+                            }
+                        });
+                    });
+                }
+            }
+
+            if (sessionId === readAloudSessionRef.current) {
+                stopReadAloud();
+            }
+        } catch (error) {
+            if (sessionId === readAloudSessionRef.current) {
+                const msg = error instanceof Error ? error.message : 'Read aloud playback failed';
+                console.error('Reader Read Aloud error:', error);
+                stopReadAloud(true);
+                showTransientReadAloudError(`Read aloud error: ${msg}`);
+            }
+        }
+    };
+
+    const handleToggleReadAloud = () => {
+        if (isReadingAloud) {
+            stopReadAloud();
+            return;
+        }
+
+        if (!article) return;
+
+        if (viewMode === 'browser') {
+            isNavigatingFromChat.current = false;
+            setViewMode('reader');
+        }
+
+        const readerHtml = sanitizedContent || article.contentSnippet || '';
+        const segments = extractReaderSegmentsForTTS(cleanTitle(article.title), readerHtml);
+        if (segments.length === 0) {
+            showTransientReadAloudError('No readable text available in Reader View for this article.');
+            return;
+        }
+
+        const paragraphs = segments.map(s => s.text);
+        const detectedLang = detectLanguageFromText(
+            paragraphs.join(' '),
+            settings.readAloudLanguage || settings.summaryLanguage
+        );
+
+        readAloudSegmentsRef.current = segments;
+        setReadAloudParagraphs(paragraphs);
+        readAloudLanguageRef.current = detectedLang.code;
+        setReadAloudLanguage(detectedLang.code);
+        setReadAloudError(null);
+        setIsReadAloudPaused(false);
+        setIsReadingAloud(true);
+        currentParagraphIndexRef.current = 0;
+        setCurrentParagraphIndex(0);
+
+        speakParagraphAt(0, paragraphs, detectedLang.code);
+    };
+
+    const handleToggleReadAloudPause = () => {
+        if (!isReadingAloud) return;
+
+        if (isReadAloudPaused) {
+            if (ttsControllerRef.current) {
+                ttsControllerRef.current.resume();
+            } else if (readAloudAudioRef.current) {
+                readAloudAudioRef.current.play().catch(e => console.warn('Audio resume error:', e));
+            }
+            setIsReadAloudPaused(false);
+        } else {
+            if (ttsControllerRef.current) {
+                ttsControllerRef.current.pause();
+            } else if (readAloudAudioRef.current) {
+                readAloudAudioRef.current.pause();
+            }
+            setIsReadAloudPaused(true);
+        }
+    };
+
+    const handleSkipParagraph = (delta: number) => {
+        if (readAloudParagraphs.length === 0) return;
+        const nextIndex = Math.max(
+            0,
+            Math.min(readAloudParagraphs.length - 1, currentParagraphIndexRef.current + delta)
+        );
+        setIsReadAloudPaused(false);
+        speakParagraphAt(nextIndex, readAloudParagraphs, readAloudLanguageRef.current);
+    };
+
+    const handleChangeReadAloudSpeed = () => {
+        const rates = [0.75, 1.0, 1.25, 1.5, 2.0];
+        const currentIndex = rates.indexOf(readAloudRate);
+        const nextRate = rates[(currentIndex + 1) % rates.length];
+        readAloudRateRef.current = nextRate;
+        setReadAloudRate(nextRate);
+
+        if (ttsControllerRef.current) {
+            ttsControllerRef.current.setRate(nextRate);
+        } else if (readAloudAudioRef.current) {
+            readAloudAudioRef.current.playbackRate = nextRate;
+        }
+    };
+
+    const handleChangeReadAloudLanguage = (newCode: string) => {
+        readAloudLanguageRef.current = newCode;
+        setReadAloudLanguage(newCode);
+        if (isReadingAloud && readAloudParagraphs.length > 0) {
+            setIsReadAloudPaused(false);
+            speakParagraphAt(currentParagraphIndexRef.current, readAloudParagraphs, newCode);
+        }
+    };
+
     return (
         <div className={`article-view ${viewMode}-mode`} data-platform={isAndroid() ? 'android' : 'desktop'}>
             <div className="article-view-container">
@@ -1510,6 +1874,15 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                             <Zap size={18} />
                         </button>
                         <button
+                            className={`action-btn ${isReadingAloud ? 'active' : ''}`}
+                            onClick={handleToggleReadAloud}
+                            disabled={isFetchingContent}
+                            data-tooltip={isReadingAloud ? "Stop Reading Aloud" : "Read Article Aloud"}
+                            data-tooltip-align="right"
+                        >
+                            <Volume2 size={18} />
+                        </button>
+                        <button
                             className="action-btn"
                             onClick={() => setShowShareCard(true)}
                             data-tooltip="Share"
@@ -1535,7 +1908,12 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                         </button>
                         <button
                             className="action-btn"
-                            onClick={() => setShowAIPodcast(true)}
+                            onClick={() => {
+                                if (isReadingAloud) {
+                                    stopReadAloud();
+                                }
+                                setShowAIPodcast(true);
+                            }}
                             data-tooltip="AI Podcast"
                             data-tooltip-align="right"
                         >
@@ -1587,6 +1965,90 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                         </button>
                     </div>
                 </div>
+
+                {/* Sticky Reader Read-Aloud Playback Bar */}
+                {isReadingAloud && readAloudParagraphs.length > 0 && (
+                    <div className="read-aloud-bar">
+                        <div className="read-aloud-controls">
+                            <button
+                                className="read-aloud-btn"
+                                onClick={handleToggleReadAloudPause}
+                                title={isReadAloudPaused ? 'Resume' : 'Pause'}
+                            >
+                                {isReadAloudPaused ? <Play size={16} /> : <Pause size={16} />}
+                            </button>
+                            <button
+                                className="read-aloud-btn"
+                                onClick={() => handleSkipParagraph(-1)}
+                                disabled={currentParagraphIndex <= 0}
+                                title="Previous Paragraph"
+                            >
+                                <SkipBack size={15} />
+                            </button>
+                            <button
+                                className="read-aloud-btn"
+                                onClick={() => handleSkipParagraph(1)}
+                                disabled={currentParagraphIndex >= readAloudParagraphs.length - 1}
+                                title="Next Paragraph"
+                            >
+                                <SkipForward size={15} />
+                            </button>
+                        </div>
+
+                        <div className="read-aloud-progress">
+                            <span className="read-aloud-status">
+                                {currentParagraphIndex === 0
+                                    ? `Title • 1 / ${readAloudParagraphs.length}`
+                                    : `Paragraph ${currentParagraphIndex + 1} / ${readAloudParagraphs.length}`}
+                            </span>
+                            <div className="read-aloud-progress-track">
+                                <div
+                                    className="read-aloud-progress-fill"
+                                    style={{
+                                        width: `${Math.round(((currentParagraphIndex + 1) / readAloudParagraphs.length) * 100)}%`
+                                    }}
+                                />
+                            </div>
+                        </div>
+
+                        <div className="read-aloud-actions">
+                            <button
+                                className="read-aloud-speed-btn"
+                                onClick={handleChangeReadAloudSpeed}
+                                title={`Playback Speed: ${readAloudRate}x`}
+                            >
+                                {readAloudRate}x
+                            </button>
+                            <select
+                                className="read-aloud-lang-select"
+                                value={readAloudLanguage}
+                                onChange={(e) => handleChangeReadAloudLanguage(e.target.value)}
+                                title="Voice Language"
+                            >
+                                {SUPPORTED_LANGUAGES.map(lang => (
+                                    <option key={lang.code} value={lang.code}>
+                                        {lang.name}
+                                    </option>
+                                ))}
+                            </select>
+                            <button
+                                className="read-aloud-btn read-aloud-stop-btn"
+                                onClick={() => stopReadAloud()}
+                                title="Stop Reading"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                {readAloudError && (
+                    <div className="summary-pane error">
+                        <div className="summary-pane-content">
+                            {readAloudError}
+                        </div>
+                    </div>
+                )}
 
                 {/* Inline summary panel - only shown in inline mode */}
                 {summaryMode === 'inline' && summary && showInlineSummary && (
@@ -1930,10 +2392,8 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                             ref={webviewRef}
                             src={webviewUrl}
                             className="webview"
-                            allowpopups={true}
+                            allowpopups={'true' as any}
                             webpreferences="nativeWindowOpen=yes, contextIsolation=no, nodeIntegration=no, sandbox=no"
-                        // useragent is optional, electron uses default if omitted which is usually fine, or we can append
-                        // But for safety let's leave it default to match the OS
                         />
                     ) : Capacitor.isNativePlatform() ? (
                         <div className="webview-placeholder" style={{

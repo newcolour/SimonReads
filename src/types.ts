@@ -52,6 +52,7 @@ export type RetentionPeriod = 7 | 14 | 30 | 90 | 365 | -1; // days, -1 = forever
 export type SummaryTone = 'neutral' | 'formal' | 'witty' | 'critical' | 'eli5';
 export type SummaryLength = 'short' | 'medium' | 'long';
 export type SummaryDepth = 'brief' | 'detailed' | 'comprehensive';
+export type PodcastStyle = 'summary' | 'discussion' | 'news-brief';
 
 // Reading Personalities
 export type ReadingPersonality =
@@ -96,6 +97,11 @@ export interface AppSettings {
     readAloudLanguage: string;
     pdfSummaryLength?: SummaryLength;
     pdfSummaryDepth?: SummaryDepth;
+    podcastStyle?: PodcastStyle;
+    podcastLength?: SummaryLength;
+    podcastTone?: SummaryTone;
+    podcastLanguage?: string;
+    podcastCustomPrompt?: string;
     dailyNewsreelTimeHorizon: 1 | 4 | 12 | 24; // hours
     usePublicationColors: boolean; // Apply publication brand colors to article view
     // Email settings

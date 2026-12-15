@@ -29,6 +29,7 @@ interface SidebarProps {
     isRefreshing?: boolean;
     onOpenSettings?: () => void;
     onOpenDailyNewsreel?: () => void;
+    onOpenSourceDailyNewsreel?: (feedId: string) => void;
     onOpenAskLibrary?: () => void;
     onOpenDriveMode?: () => void;
 }
@@ -61,6 +62,7 @@ export default function Sidebar({
     isRefreshing,
     onOpenSettings,
     onOpenDailyNewsreel,
+    onOpenSourceDailyNewsreel,
     onOpenAskLibrary,
     onOpenDriveMode
 }: SidebarProps) {
@@ -442,10 +444,10 @@ export default function Sidebar({
         e.preventDefault();
         e.stopPropagation();
 
-        // Context menu dimensions (based on actual menu with 6 items + 3 dividers)
+        // Context menu dimensions (based on actual menu with items + dividers)
         // Each item is ~40px tall, dividers are ~9px
         const menuWidth = 220;
-        const menuHeight = 280; // 6 items * 40px + 3 dividers * 9px + padding
+        const menuHeight = 325;
 
         // Get viewport dimensions
         const viewportWidth = window.innerWidth;
@@ -618,6 +620,13 @@ export default function Sidebar({
     const handleContextRefresh = () => {
         if (contextMenu.feed && onRefreshFeed) {
             onRefreshFeed(contextMenu.feed.id);
+            closeContextMenu();
+        }
+    };
+
+    const handleContextDailyNewsreel = () => {
+        if (contextMenu.feed && onOpenSourceDailyNewsreel) {
+            onOpenSourceDailyNewsreel(contextMenu.feed.id);
             closeContextMenu();
         }
     };
@@ -1132,6 +1141,12 @@ export default function Sidebar({
                             <RefreshCw size={14} />
                             <span>Refresh Feed</span>
                         </div>
+                        {onOpenSourceDailyNewsreel && (
+                            <div className="context-menu-item" onClick={handleContextDailyNewsreel}>
+                                <Newspaper size={14} />
+                                <span>Daily Newsreel</span>
+                            </div>
+                        )}
                         <div className="context-menu-divider"></div>
                         <div className="context-menu-item" onClick={handleCopyFeedLink}>
                             <Copy size={14} />

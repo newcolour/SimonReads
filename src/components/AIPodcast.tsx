@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { X, Mic, Play, Pause, Loader, FileText, Radio } from 'lucide-react';
-import { AppSettings } from '../types';
+import { AppSettings, PodcastStyle, SummaryLength } from '../types';
 import { AIPodcastService, GeneratedPodcast } from '../services/aiPodcastService';
 import { TTSService } from '../services/ttsService';
 import { safeFetch } from '../utils/fetchUtils';
+import { getLanguageConfig, SUPPORTED_LANGUAGES } from '../utils/languageUtils';
 import './AIPodcast.css';
 
 interface AIPodcastProps {
@@ -13,8 +14,6 @@ interface AIPodcastProps {
     onClose: () => void;
 }
 
-type PodcastStyle = 'summary' | 'discussion' | 'news-brief';
-
 const STYLE_OPTIONS: { id: PodcastStyle; name: string; icon: any; description: string }[] = [
     { id: 'summary', name: 'Summary', icon: FileText, description: 'Conversational summary' },
     { id: 'discussion', name: 'Discussion', icon: Radio, description: 'Two-host dialogue' },
@@ -22,7 +21,12 @@ const STYLE_OPTIONS: { id: PodcastStyle; name: string; icon: any; description: s
 ];
 
 export default function AIPodcast({ articleTitle, articleContent, settings, onClose }: AIPodcastProps) {
-    const [style, setStyle] = useState<PodcastStyle>('summary');
+    const defaultLang = getLanguageConfig(
+        settings.podcastLanguage || settings.summaryLanguage || settings.readAloudLanguage
+    ).name;
+    const [style, setStyle] = useState<PodcastStyle>(settings.podcastStyle || 'summary');
+    const [length, setLength] = useState<SummaryLength>(settings.podcastLength || 'medium');
+    const [language, setLanguage] = useState<string>(defaultLang);
     const [isGenerating, setIsGenerating] = useState(false);
     const [progress, setProgress] = useState(0);
     const [status, setStatus] = useState('');
@@ -31,6 +35,12 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
     const [error, setError] = useState<string | null>(null);
     const isPlayingRef = useRef(false);
     const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+    const hasAIConfigured = Boolean(
+        settings.geminiApiKey ||
+        settings.openaiApiKey ||
+        settings.claudeApiKey ||
+        settings.aiProvider === 'ollama'
+    );
 
     // Stop audio when component unmounts or closes
     useEffect(() => {
@@ -57,6 +67,10 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                 articleContent,
                 settings,
                 style,
+                length,
+                tone: settings.podcastTone || settings.summaryTone || 'neutral',
+                language,
+                customPrompt: settings.podcastCustomPrompt,
                 onProgress: (p, s) => {
                     setProgress(p);
                     setStatus(s);
@@ -79,18 +93,11 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
             .replace(/\*([^*]+)\*/g, '$1')
             // Remove markdown links [text](url) -> text
             .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-            // Remove stage directions in brackets or parentheses
+            // Remove stage directions in brackets or parenthetical stage cues
             .replace(/\[.*?\]/g, '')
-            .replace(/\(.*?sound.*?\)/gi, '')
-            .replace(/\(.*?music.*?\)/gi, '')
-            .replace(/\(.*?intro.*?\)/gi, '')
-            .replace(/\(.*?outro.*?\)/gi, '')
-            .replace(/\(.*?pause.*?\)/gi, '')
-            // Remove common stage direction patterns
-            .replace(/^.*?sound.*?$/gmi, '')
-            .replace(/^.*?music.*?$/gmi, '')
-            .replace(/^.*?intro.*?$/gmi, '')
-            .replace(/^.*?outro.*?$/gmi, '')
+            .replace(/\((?:[^)]*\b(?:sound|music|intro|outro|pause|sfx|applause|laugh|sigh)\b[^)]*)\)/gi, '')
+            // Remove standalone stage-direction lines (without dialogue colons)
+            .replace(/^\s*(?:intro|outro|theme music|music fades|sound effect)\s*$/gmi, '')
             // Remove extra whitespace and newlines
             .replace(/\n{3,}/g, '\n\n')
             .trim();
@@ -99,22 +106,27 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
     const parseDialogue = (script: string): Array<{ speaker: string; text: string }> => {
         const lines = script.split('\n');
         const dialogue: Array<{ speaker: string; text: string }> = [];
+        let currentSpeaker: 'alex' | 'jordan' | 'narrator' = 'narrator';
+        const speakableRegex = /[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FFF]/;
 
         for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
 
-            // Match patterns like "Alex: text" or "Jordan: text"
-            const match = trimmed.match(/^(Alex|Jordan):\s*(.+)$/i);
+            // Match speaker headers like "Alex: text", "- Alex:", or "Alex (Host):"
+            const match = trimmed.match(/^(?:[-•*]\s*)?(Alex|Jordan)(?:\s*\([^)]*\))?\s*:\s*(.*)$/i);
             if (match) {
+                currentSpeaker = match[1].toLowerCase() as 'alex' | 'jordan';
+                const spokenText = match[2].trim();
+                if (spokenText && speakableRegex.test(spokenText)) {
+                    dialogue.push({
+                        speaker: currentSpeaker,
+                        text: spokenText
+                    });
+                }
+            } else if (speakableRegex.test(trimmed)) {
                 dialogue.push({
-                    speaker: match[1].toLowerCase(),
-                    text: match[2].trim()
-                });
-            } else {
-                // Non-dialogue text (narrator or intro/outro)
-                dialogue.push({
-                    speaker: 'narrator',
+                    speaker: currentSpeaker,
                     text: trimmed
                 });
             }
@@ -172,66 +184,79 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
         }
     };
 
-    const playDialogueWithTTS = async (dialogue: Array<{ speaker: string; text: string }>) => {
-        const language = settings.readAloudLanguage || 'en-US';
+    const playDialogueWithTTS = async (
+        dialogue: Array<{ speaker: string; text: string }>,
+        targetLanguage?: string
+    ) => {
+        const langConfig = getLanguageConfig(
+            targetLanguage || settings.podcastLanguage || settings.summaryLanguage || settings.readAloudLanguage
+        );
+        const ttsLang = langConfig.code;
 
-        // Check if Edge-TTS is available (Electron only)
-        const ipcRenderer = (window as any).ipcRenderer;
-        const useEdgeTTS = !!ipcRenderer;
+        let useEdgeTTS = TTSService.isEdgeTTSAvailable();
 
         for (let i = 0; i < dialogue.length; i++) {
             if (!isPlayingRef.current) break;
             const { speaker, text } = dialogue[i];
 
+            const rateMap: Record<string, number> = {
+                'alex': 0.93,
+                'jordan': 1.08,
+                'narrator': 1.0
+            };
+            const rate = rateMap[speaker] || 1.0;
+
             if (useEdgeTTS) {
-                // Use Edge-TTS with different neural voices for each speaker
+                // Use Edge-TTS with language-matched neural voices for each speaker
                 const voiceMap: Record<string, string> = {
-                    'alex': 'en-US-GuyNeural',      // Male voice
-                    'jordan': 'en-US-JennyNeural',  // Female voice
-                    'narrator': 'en-US-AriaNeural'  // Neutral voice
+                    'alex': langConfig.edgeVoices.alex,
+                    'jordan': langConfig.edgeVoices.jordan,
+                    'narrator': langConfig.edgeVoices.narrator
                 };
 
-                const voice = voiceMap[speaker] || 'en-US-AriaNeural';
+                const voice = voiceMap[speaker] || langConfig.edgeVoices.narrator;
 
-                await new Promise<void>((resolve, reject) => {
-                    if (!isPlayingRef.current) return resolve();
-                    TTSService.speakEdgeTTS(
-                        text,
-                        voice,
-                        1.0, // Normal rate for Edge-TTS (it already sounds natural)
-                        () => resolve(),
-                        (error) => {
+                try {
+                    await new Promise<void>((resolve, reject) => {
+                        if (!isPlayingRef.current) return resolve();
+                        TTSService.speakEdgeTTS(
+                            text,
+                            voice,
+                            1.0, // Normal rate for Edge-TTS (it already sounds natural)
+                            () => resolve(),
+                            (error) => {
+                                if (!isPlayingRef.current) return resolve();
+                                reject(error);
+                            }
+                        ).catch((err) => {
                             if (!isPlayingRef.current) return resolve();
-                            console.error('Edge-TTS error:', error);
-                            reject(error);
-                        }
-                    );
-                });
-            } else {
-                // Fallback to playback rate differences for non-Electron platforms
-                const rateMap: Record<string, number> = {
-                    'alex': 0.85,    // Noticeably slower (deeper/male-sounding)
-                    'jordan': 1.15,  // Noticeably faster (higher/female-sounding)
-                    'narrator': 1.0  // Normal
-                };
-
-                const rate = rateMap[speaker] || 1.0;
-
-                await new Promise<void>((resolve, reject) => {
-                    if (!isPlayingRef.current) return resolve();
-                    TTSService.speak({
-                        text,
-                        language,
-                        playbackRate: rate,
-                        onEnd: () => resolve(),
-                        onError: (error) => {
-                            if (!isPlayingRef.current) return resolve();
-                            console.error('TTS error:', error);
-                            reject(error);
-                        }
+                            reject(err);
+                        });
                     });
-                });
+                    continue;
+                } catch (error) {
+                    console.warn('Edge-TTS unavailable or failed, falling back to TTSService.speak:', error);
+                    useEdgeTTS = false;
+                }
             }
+
+            await new Promise<void>((resolve, reject) => {
+                if (!isPlayingRef.current) return resolve();
+                TTSService.speak({
+                    text,
+                    language: ttsLang,
+                    playbackRate: rate,
+                    onEnd: () => resolve(),
+                    onError: (error) => {
+                        if (!isPlayingRef.current) return resolve();
+                        console.error('TTS error:', error);
+                        reject(error);
+                    }
+                }).catch((err) => {
+                    if (!isPlayingRef.current) return resolve();
+                    reject(err);
+                });
+            });
         }
     };
 
@@ -258,26 +283,29 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
             console.log('Cleaned script:', cleanedScript.substring(0, 100));
 
             try {
+                // Always match voice language to the podcast script language
+                const activeLang = getLanguageConfig(
+                    podcast.language || language || settings.podcastLanguage || settings.summaryLanguage || settings.readAloudLanguage
+                );
+                const activeStyle = podcast.style || style;
                 // Check if this is a discussion style with dialogue
-                const isDiscussion = style === 'discussion' && cleanedScript.includes('Alex:');
-                console.log('Is discussion:', isDiscussion, 'Style:', style);
+                const isDiscussion = activeStyle === 'discussion' && /(^|\n)\s*(?:[-•*]\s*)?(?:Alex|Jordan)(?:\s*\([^)]*\))?\s*:/i.test(cleanedScript);
+                const dialogue = isDiscussion ? parseDialogue(cleanedScript) : [];
+                console.log('Is discussion:', isDiscussion, 'Style:', activeStyle, 'Language:', activeLang.name, 'Lines:', dialogue.length);
 
-                if (isDiscussion) {
-                    // Parse dialogue and play with different voices
-                    const dialogue = parseDialogue(cleanedScript);
-                    console.log('Parsed dialogue:', dialogue.length, 'lines');
-
+                if (isDiscussion && dialogue.length > 0) {
+                    // Play parsed dialogue with different voices
                     if (provider === 'openai' && settings.openaiApiKey) {
                         console.log('Using OpenAI multi-voice');
                         await playDialogueWithOpenAI(dialogue);
                     } else {
-                        console.log('Using TTS multi-voice');
-                        await playDialogueWithTTS(dialogue);
+                        console.log('Using TTS multi-voice for', activeLang.name);
+                        await playDialogueWithTTS(dialogue, activeLang.name);
                     }
                     console.log('Dialogue playback complete');
                 } else {
                     // Single voice playback for summary and news-brief styles
-                    console.log('Using single voice, provider:', provider);
+                    console.log('Using single voice, provider:', provider, 'language:', activeLang.code);
                     if (provider === 'openai' && settings.openaiApiKey) {
                         const response = await safeFetch('https://api.openai.com/v1/audio/speech', {
                             method: 'POST',
@@ -316,11 +344,10 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                             });
                         });
                     } else {
-                        const language = settings.readAloudLanguage || 'en-US';
                         await new Promise<void>((resolve) => {
                             TTSService.speak({
                                 text: cleanedScript,
-                                language,
+                                language: activeLang.code,
                                 playbackRate: 1.0,
                                 onEnd: () => {
                                     console.log('TTS ended');
@@ -389,6 +416,33 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                                 </div>
                             </div>
 
+                            <div className="podcast-options-row">
+                                <div className="podcast-option-field">
+                                    <label>Length</label>
+                                    <select
+                                        value={length}
+                                        onChange={e => setLength(e.target.value as SummaryLength)}
+                                    >
+                                        <option value="short">Short (~1-2 min)</option>
+                                        <option value="medium">Medium (~3-4 min)</option>
+                                        <option value="long">Long (~5-7 min)</option>
+                                    </select>
+                                </div>
+                                <div className="podcast-option-field">
+                                    <label>Language &amp; Voice</label>
+                                    <select
+                                        value={language}
+                                        onChange={e => setLanguage(e.target.value)}
+                                    >
+                                        {SUPPORTED_LANGUAGES.map(lang => (
+                                            <option key={lang.code} value={lang.name}>
+                                                {lang.name}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+
                             {isGenerating ? (
                                 <div className="generating-state">
                                     <Loader size={32} className="spin" />
@@ -401,7 +455,7 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                                 <button
                                     className="generate-btn"
                                     onClick={handleGenerate}
-                                    disabled={!settings.geminiApiKey && !settings.openaiApiKey}
+                                    disabled={!hasAIConfigured}
                                 >
                                     <Mic size={20} />
                                     Generate Podcast
@@ -412,7 +466,7 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                                 <div className="error-message">{error}</div>
                             )}
 
-                            {!settings.geminiApiKey && !settings.openaiApiKey && (
+                            {!hasAIConfigured && (
                                 <div className="api-warning">
                                     ⚠️ Configure an AI API key in Settings to use this feature
                                 </div>
@@ -430,7 +484,8 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
                                 <div className="podcast-info">
                                     <div className="podcast-title">{articleTitle}</div>
                                     <div className="podcast-meta">
-                                        {STYLE_OPTIONS.find(s => s.id === style)?.name} •
+                                        {STYLE_OPTIONS.find(s => s.id === (podcast.style || style))?.name} •{' '}
+                                        {podcast.language || language} •{' '}
                                         Est. {formatDuration(podcast.duration || 0)}
                                     </div>
                                 </div>
@@ -445,9 +500,18 @@ export default function AIPodcast({ articleTitle, articleContent, settings, onCl
 
                             <button
                                 className="regenerate-btn"
-                                onClick={() => setPodcast(null)}
+                                onClick={() => {
+                                    isPlayingRef.current = false;
+                                    if (currentAudioRef.current) {
+                                        currentAudioRef.current.pause();
+                                        currentAudioRef.current = null;
+                                    }
+                                    TTSService.stopCurrent();
+                                    setIsPlaying(false);
+                                    setPodcast(null);
+                                }}
                             >
-                                Try Different Style
+                                Try Different Style / Settings
                             </button>
                         </div>
                     )}
