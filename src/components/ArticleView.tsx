@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Loader, LogIn, X, Trash2, Globe, BookOpen, Brain, MessageCircle, Star, Volume2, Play, Pause, SkipBack, SkipForward, ArrowUp, Timer, Zap, Share2, Layers, Shield, Mic, Bug, ListPlus, Check } from 'lucide-react';
@@ -6,7 +6,8 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import DOMPurify from 'dompurify';
 import { Article, AppSettings, Feed } from '../types';
-import { useAudioPlayer } from '../contexts/AudioPlayerContext';
+import { storage } from '../storage';
+import { useAudioQueue } from '../contexts/AudioPlayerContext';
 import { summarizeArticle } from '../summaryService';
 import { findRelatedArticles } from '../personalityUtils';
 import { usePersonalityConfig } from '../hooks/usePersonality';
@@ -16,27 +17,24 @@ import { openExternalUrl, isElectron, isAndroid } from '../utils/platform';
 import { getPublicationColors, applyPublicationColors } from '../utils/publicationColors';
 import { TTSService, TTSController } from '../services/ttsService';
 import { extractReaderSegmentsForTTS, isLeafProseElement, READER_PROSE_SELECTOR, ReaderTTSSegment } from '../utils/ttsCleanUtils';
+import { cleanTextFast } from '../utils/textUtils';
 import { detectLanguageFromText, SUPPORTED_LANGUAGES } from '../utils/languageUtils';
 import { safeFetch } from '../utils/fetchUtils';
 import { ReadingPositionService } from '../services/readingPositionService';
 import { ReadingStatsService } from '../services/readingStatsService';
 import RedditComments from './RedditComments';
-import FocusMode from './FocusMode';
-import SpeedReader from './SpeedReader';
-import ShareCard from './ShareCard';
-import StoryComparison from './StoryComparison';
-import FactCheck from './FactCheck';
-import AIPodcast from './AIPodcast';
 import FocusTimerWidget from './FocusTimerWidget';
 import './ArticleView.css';
 
-// Helper to strip HTML tags and decode entities from titles
-const cleanTitle = (title: string): string => {
-    if (!title) return '';
-    const temp = document.createElement('div');
-    temp.innerHTML = title;
-    return temp.textContent || temp.innerText || title;
-};
+const FocusMode = lazy(() => import('./FocusMode'));
+const SpeedReader = lazy(() => import('./SpeedReader'));
+const ShareCard = lazy(() => import('./ShareCard'));
+const StoryComparison = lazy(() => import('./StoryComparison'));
+const FactCheck = lazy(() => import('./FactCheck'));
+const AIPodcast = lazy(() => import('./AIPodcast'));
+
+// Helper to strip HTML tags and decode entities from titles without DOM churn
+const cleanTitle = (title: string): string => cleanTextFast(title) || title || '';
 
 interface ArticleViewProps {
     article: Article | null;
@@ -96,7 +94,7 @@ const getPublicationStyle = (feedTitle: string, theme: string) => {
 };
 
 export default function ArticleView({ article, feed, feeds = [], settings, allArticles = [], onClose, onDelete, onToggleSaved, onSelectArticle }: ArticleViewProps) {
-    const { addToQueue, queue, removeFromQueue } = useAudioPlayer();
+    const { addToQueue, queue, removeFromQueue } = useAudioQueue();
     const isAudioQueued = article?.enclosure ? queue.some(t => t.url === article.enclosure?.url) : false;
     const feedTitle = feed?.title || article?.feedTitle;
     const personalityConfig = usePersonalityConfig(settings.readingPersonality);
@@ -114,6 +112,41 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
     const [fetchedContent, setFetchedContent] = useState<string | null>(null);
     const [isFetchingContent, setIsFetchingContent] = useState(false);
     const [isPartialContent, setIsPartialContent] = useState(false);
+    const [hydratedBody, setHydratedBody] = useState<string | null>(null);
+    const [bodyReady, setBodyReady] = useState(false);
+
+    // Load lazy article body from IndexedDB when switching articles
+    useEffect(() => {
+        if (!article) {
+            setHydratedBody(null);
+            setBodyReady(true);
+            return;
+        }
+        if (article.content && article.content.length > 0) {
+            setHydratedBody(article.content);
+            setBodyReady(true);
+            return;
+        }
+        let cancelled = false;
+        setHydratedBody(null);
+        setBodyReady(false);
+        storage.getArticleContent(article.id)
+            .then(body => {
+                if (!cancelled) {
+                    setHydratedBody(body || null);
+                    setBodyReady(true);
+                }
+            })
+            .catch(() => {
+                if (!cancelled) {
+                    setHydratedBody(null);
+                    setBodyReady(true);
+                }
+            });
+        return () => { cancelled = true; };
+    }, [article?.id, article?.content]);
+
+    const effectiveArticleContent = hydratedBody || article?.content || '';
     const webviewRef = useRef<any>(null);
     const [webviewUrl, setWebviewUrl] = useState<string>('');
     const isNavigatingFromChat = useRef(false);
@@ -421,14 +454,14 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
     // Fetch article content if missing or too short
     useEffect(() => {
         const fetchArticleContent = async () => {
-            if (!article || viewMode !== 'reader') {
-                console.log('Skipping fetch - article:', !!article, 'viewMode:', viewMode);
+            if (!article || viewMode !== 'reader' || !bodyReady) {
                 return;
             }
 
             // Check if we need to fetch content
             // Smarter detection: check if content looks like a snippet
-            const contentLength = article.content?.length || 0;
+            const baseContent = effectiveArticleContent;
+            const contentLength = baseContent.length || 0;
 
             // Check if content is a snippet by looking for indicators:
             // 1. Very short text content (after stripping HTML)
@@ -437,18 +470,16 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
             // 4. NPR domain with minimal content
             let isSnippet = false;
 
-            if (article.content) {
-                // Strip HTML tags to get text length
-                const tempDiv = document.createElement('div');
-                tempDiv.innerHTML = article.content;
-                const textContent = tempDiv.textContent || '';
+            if (baseContent) {
+                // Strip HTML tags to get text length without DOM allocation
+                const textContent = cleanTextFast(baseContent);
                 const textLength = textContent.trim().length;
 
                 // Count paragraphs
-                const paragraphCount = (article.content.match(/<p[^>]*>/gi) || []).length;
+                const paragraphCount = (baseContent.match(/<p[^>]*>/gi) || []).length;
 
                 // Check for tracking pixels (NPR uses these)
-                const hasTrackingPixel = article.content.includes('tracking/npr-rss-pixel.png');
+                const hasTrackingPixel = baseContent.includes('tracking/npr-rss-pixel.png');
 
                 // Check if it's an NPR article
                 const isNPR = article.link.includes('npr.org') || article.feedTitle?.toLowerCase().includes('npr');
@@ -456,7 +487,7 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                 // Check if it's OMG! Ubuntu (they include "You're reading" footer in RSS)
                 const isOMGUbuntu = article.link.includes('omgubuntu.co.uk') ||
                     article.feedTitle?.toLowerCase().includes('omg') ||
-                    article.content.includes('You\'re reading');
+                    baseContent.includes('You\'re reading');
 
                 // Check for Boing Boing
                 const isBoingBoing = article.link.includes('boingboing.net') ||
@@ -469,31 +500,8 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
 
                 // Check for generic "truncated feed" footer pattern common in WordPress
                 // distinct enough to not trigger false positives
-                const hasTruncatedFooter = article.content.includes('appeared first on');
+                const hasTruncatedFooter = baseContent.includes('appeared first on');
 
-                console.log('Content analysis:', {
-                    contentLength,
-                    textLength,
-                    paragraphCount,
-                    hasTrackingPixel,
-                    isNPR,
-                    isOMGUbuntu,
-                    isBoingBoing,
-                    isNYT,
-                    hasTruncatedFooter,
-                    feedTitle: article.feedTitle,
-                    domain: new URL(article.link).hostname
-                });
-
-                // Consider it a snippet if:
-                // - Text content is less than 300 characters, OR
-                // - Has tracking pixel and only 1-2 paragraphs (typical NPR snippet), OR
-                // - Is NPR article with less than 3 paragraphs (NPR typically provides snippets), OR
-                // - Is OMG! Ubuntu article (they always provide snippets with "You're reading" footer), OR
-                // - Is Boing Boing (always truncated), OR
-                // - Is NYT (RSS only has text description, no images), OR
-                // - Has generic truncated footer text, OR
-                // - Content is less than 800 characters total
                 isSnippet = textLength < 300 ||
                     (hasTrackingPixel && paragraphCount <= 2) ||
                     (isNPR && paragraphCount <= 3) ||
@@ -505,14 +513,6 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
             } else {
                 isSnippet = true; // No content at all
             }
-
-            console.log('Content check:', {
-                contentLength,
-                isSnippet,
-                hasFetchedContent: !!fetchedContent,
-                isFetchingContent,
-                shouldFetch: isSnippet && !fetchedContent && !isFetchingContent
-            });
 
             if (!isSnippet || fetchedContent || isFetchingContent) return;
 
@@ -939,6 +939,9 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                         }
 
                         setFetchedContent(extractedContent);
+                        if (extractedContent) {
+                            storage.saveArticleContent(article.id, extractedContent).catch(() => {});
+                        }
                     } else {
                         console.warn('Could not find main content element');
                     }
@@ -955,7 +958,7 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
         };
 
         fetchArticleContent();
-    }, [article, viewMode, fetchedContent, isFetchingContent]);
+    }, [article, viewMode, fetchedContent, isFetchingContent, bodyReady, effectiveArticleContent]);
 
     // Initialize webviewUrl when component mounts with an article
     useEffect(() => {
@@ -1024,7 +1027,7 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                 });
             }
         };
-    }, [fetchedContent, article?.content]);
+    }, [fetchedContent, effectiveArticleContent]);
 
     const handleDebug = async () => {
         if (!article) return;
@@ -1130,7 +1133,7 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
         }
 
         // Generate new summary
-        const contentToSummarize = fetchedContent || article.content || article.contentSnippet || article.title || '';
+        const contentToSummarize = fetchedContent || effectiveArticleContent || article.contentSnippet || article.title || '';
         if (!contentToSummarize || contentToSummarize.trim().length === 0) {
             setSummaryError('No content available to summarize.');
             return;
@@ -1271,8 +1274,8 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
         ? applyPublicationColors(publicationColors, isDarkMode)
         : {};
 
-    // Use fetched content if available, otherwise fall back to article.content
-    const contentToDisplay = fetchedContent || article.content || '';
+    // Use fetched content if available, otherwise fall back to hydrated body or article.content
+    const contentToDisplay = fetchedContent || effectiveArticleContent || '';
 
     // Process lazy-loaded images: convert data-src to src before sanitization
     const processLazyImages = (html: string): string => {
@@ -1944,7 +1947,7 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                                 }}
                                 data-tooltip={isAudioQueued ? "In Drive Time Queue (Click to remove)" : "Add to Drive Time Queue"}
                                 data-tooltip-align="right"
-                                style={{ color: isAudioQueued ? '#22c55e' : '#38bdf8' }}
+                                style={isAudioQueued ? { color: '#22c55e' } : undefined}
                             >
                                 {isAudioQueued ? <Check size={18} /> : <ListPlus size={18} />}
                             </button>
@@ -2480,62 +2483,74 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
 
             {/* Focus Mode Overlay */}
             {showFocusMode && (
-                <FocusMode
-                    onClose={() => setShowFocusMode(false)}
-                    articleTitle={article?.title}
-                />
+                <Suspense fallback={null}>
+                    <FocusMode
+                        onClose={() => setShowFocusMode(false)}
+                        articleTitle={article?.title}
+                    />
+                </Suspense>
             )}
 
             {/* Speed Reader Overlay */}
             {showSpeedReader && (
-                <SpeedReader
-                    content={fetchedContent || article?.content || article?.contentSnippet || ''}
-                    onClose={() => setShowSpeedReader(false)}
-                />
+                <Suspense fallback={null}>
+                    <SpeedReader
+                        content={fetchedContent || effectiveArticleContent || article?.contentSnippet || ''}
+                        onClose={() => setShowSpeedReader(false)}
+                    />
+                </Suspense>
             )}
 
             {/* Share Card Modal */}
             {showShareCard && article && (
-                <ShareCard
-                    article={article}
-                    feedTitle={feedTitle}
-                    onClose={() => setShowShareCard(false)}
-                />
+                <Suspense fallback={null}>
+                    <ShareCard
+                        article={article}
+                        feedTitle={feedTitle}
+                        onClose={() => setShowShareCard(false)}
+                    />
+                </Suspense>
             )}
 
             {/* Story Comparison Modal */}
             {showStoryComparison && article && (
-                <StoryComparison
-                    article={article}
-                    allArticles={allArticles}
-                    feeds={feeds}
-                    onSelectArticle={(a) => {
-                        setShowStoryComparison(false);
-                        onSelectArticle?.(a);
-                    }}
-                    onClose={() => setShowStoryComparison(false)}
-                />
+                <Suspense fallback={null}>
+                    <StoryComparison
+                        article={article}
+                        allArticles={allArticles}
+                        feeds={feeds}
+                        onSelectArticle={(a) => {
+                            setShowStoryComparison(false);
+                            onSelectArticle?.(a);
+                        }}
+                        onClose={() => setShowStoryComparison(false)}
+                    />
+                </Suspense>
             )}
 
             {/* Fact Check Modal */}
             {showFactCheck && article && (
-                <FactCheck
-                    articleId={article.id}
-                    title={article.title}
-                    content={fetchedContent || article.content || article.contentSnippet || ''}
-                    settings={settings}
-                    onClose={() => setShowFactCheck(false)}
-                />
+                <Suspense fallback={null}>
+                    <FactCheck
+                        articleId={article.id}
+                        title={article.title}
+                        content={fetchedContent || effectiveArticleContent || article.contentSnippet || ''}
+                        settings={settings}
+                        onClose={() => setShowFactCheck(false)}
+                    />
+                </Suspense>
             )}
 
             {/* AI Podcast Modal */}
             {showAIPodcast && article && (
-                <AIPodcast
-                    articleTitle={article.title}
-                    articleContent={fetchedContent || article.content || article.contentSnippet || ''}
-                    settings={settings}
-                    onClose={() => setShowAIPodcast(false)}
-                />
+                <Suspense fallback={null}>
+                    <AIPodcast
+                        articleTitle={article.title}
+                        articleContent={fetchedContent || effectiveArticleContent || article.contentSnippet || ''}
+                        settings={settings}
+                        onClose={() => setShowAIPodcast(false)}
+                    />
+                </Suspense>
             )}
         </div >
     );

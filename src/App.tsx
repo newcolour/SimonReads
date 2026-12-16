@@ -1,17 +1,15 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, useDeferredValue, lazy, Suspense } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { NavigationBar } from '@hugotomazi/capacitor-navigation-bar';
 import { Badge } from '@capawesome/capacitor-badge';
 import { Feed, Article, AppSettings } from './types';
-import { fetchFeed, fetchFeedIcon, fetchFeedDetails } from './rssService';
+import { fetchFeedConditional, fetchFeedIcon, fetchFeedDetails } from './rssService';
 import { storage } from './storage';
 import Sidebar from './components/Sidebar';
 import ArticleList from './components/ArticleList';
 import ArticleView from './components/ArticleView';
 import Toolbar from './components/Toolbar';
-import Newsreel from './components/Newsreel';
-import WelcomeTour from './components/WelcomeTour';
 import ModernLayout from './components/ModernLayout';
 import { parseOpml } from './importService';
 import { NotificationService } from './services/notificationService';
@@ -19,14 +17,18 @@ import { KeywordAlertService } from './services/keywordAlertService';
 import { FeedHealthService } from './services/feedHealthService';
 import { usePersonalityAutoSwitch } from './hooks/usePersonality';
 import { generateNewsreelInBackground, getNewsreelState, subscribeToNewsreel } from './services/newsreelService';
-import { useAudioPlayer } from './contexts/AudioPlayerContext';
-import AskLibrary from './components/AskLibrary';
+import { useAudioQueue } from './contexts/AudioPlayerContext';
 import { applyFontSettings } from './utils/fontUtils';
 import { getLanguageConfig } from './utils/languageUtils';
+import { ReadStateEntry, reconcileFetchedArticles, runWithConcurrency } from './utils/articleIdentity';
 import './App.css';
 
+const Newsreel = lazy(() => import('./components/Newsreel'));
+const WelcomeTour = lazy(() => import('./components/WelcomeTour'));
+const AskLibrary = lazy(() => import('./components/AskLibrary'));
+
 function App() {
-    const { openDriveMode } = useAudioPlayer();
+    const { openDriveMode } = useAudioQueue();
     const [feeds, setFeeds] = useState<Feed[]>([]);
     const [articles, setArticles] = useState<Article[]>([]);
     const [selectedFeedId, setSelectedFeedId] = useState<string | null>(null);
@@ -153,103 +155,54 @@ function App() {
 
     // Load data from storage on mount
 
-    // Load data from storage
+    const readStateRef = useRef<Map<string, ReadStateEntry>>(new Map());
+    const isDataLoadedRef = useRef(false);
+    const [isDataLoaded, setIsDataLoaded] = useState(false);
+
+    const mergeReadStatesIntoRef = useCallback((entries: ReadStateEntry[]) => {
+        for (const entry of entries) {
+            readStateRef.current.set(entry.key, entry);
+        }
+    }, []);
+
+    // Load data from storage (IndexedDB primary storage with one-time non-destructive v4 migration)
     const reloadData = useCallback(async () => {
         try {
             console.log('Reloading all data from storage...');
-            // Try async loading first (Electron)
             const asyncData = await storage.loadAllDataAsync();
 
-            if (asyncData) {
-                setFeeds(asyncData.feeds);
-                setArticles(asyncData.articles);
+            readStateRef.current = asyncData.readStateMap || new Map();
+            setFeeds(asyncData.feeds);
+            setArticles(asyncData.articles);
 
-                // Merge saved settings with defaults and harmonize language settings
-                const s: Partial<AppSettings> = asyncData.settings || {};
-                const harmonizedLang = getLanguageConfig(
-                    s.podcastLanguage || s.summaryLanguage || s.readAloudLanguage || 'English'
-                );
-                setSettings(prev => ({
-                    ...prev, // Keep initial state defaults
-                    ...s,    // Override with saved
-                    // Ensure critical fields are valid
-                    theme: s.theme || 'dark',
-                    font: s.font || 'system-ui',
-                    fontSize: s.fontSize || 'medium',
-                    retentionPeriod: s.retentionPeriod ?? 30,
-                    summaryLanguage: harmonizedLang.name,
-                    podcastLanguage: harmonizedLang.name,
-                    readAloudLanguage: harmonizedLang.code,
-                    podcastStyle: s.podcastStyle ?? 'summary',
-                    podcastLength: s.podcastLength ?? 'medium',
-                    podcastTone: s.podcastTone ?? 'neutral',
-                    podcastCustomPrompt: s.podcastCustomPrompt ?? '',
-                }));
-            } else {
-                // Fallback to sync (Web / Error)
-                const savedFeeds = storage.getFeeds();
-                const savedArticles = storage.getArticles();
-                const savedSettings = storage.getSettings();
-                const harmonizedLang = getLanguageConfig(
-                    savedSettings.podcastLanguage || savedSettings.summaryLanguage || savedSettings.readAloudLanguage || 'English'
-                );
+            // Merge saved settings with defaults and harmonize language settings
+            const s: Partial<AppSettings> = asyncData.settings || {};
+            const harmonizedLang = getLanguageConfig(
+                s.podcastLanguage || s.summaryLanguage || s.readAloudLanguage || 'English'
+            );
+            setSettings(prev => ({
+                ...prev, // Keep initial state defaults
+                ...s,    // Override with saved
+                // Ensure critical fields are valid
+                theme: s.theme || 'dark',
+                font: s.font || 'system-ui',
+                fontSize: s.fontSize || 'medium',
+                retentionPeriod: s.retentionPeriod ?? 30,
+                summaryLanguage: harmonizedLang.name,
+                podcastLanguage: harmonizedLang.name,
+                readAloudLanguage: harmonizedLang.code,
+                podcastStyle: s.podcastStyle ?? 'summary',
+                podcastLength: s.podcastLength ?? 'medium',
+                podcastTone: s.podcastTone ?? 'neutral',
+                podcastCustomPrompt: s.podcastCustomPrompt ?? '',
+            }));
 
-                setFeeds(savedFeeds);
-                setArticles(savedArticles);
-                setSettings({
-                    theme: savedSettings.theme || 'dark',
-                    font: savedSettings.font || 'system-ui',
-                    fontSize: savedSettings.fontSize || 'medium',
-                    autoRefreshInterval: savedSettings.autoRefreshInterval || 0,
-                    retentionPeriod: savedSettings.retentionPeriod ?? 30,
-                    geminiApiKey: savedSettings.geminiApiKey || '',
-                    geminiModel: savedSettings.geminiModel || 'gemini-2.5-flash',
-                    openaiApiKey: savedSettings.openaiApiKey || '',
-                    summaryTone: savedSettings.summaryTone ?? 'neutral',
-                    summaryLanguage: harmonizedLang.name,
-                    summaryLength: savedSettings.summaryLength ?? 'medium',
-                    summaryDepth: savedSettings.summaryDepth ?? 'detailed',
-                    summaryPrompt: savedSettings.summaryPrompt ?? '',
-                    readAloudLanguage: harmonizedLang.code,
-                    podcastStyle: savedSettings.podcastStyle ?? 'summary',
-                    podcastLength: savedSettings.podcastLength ?? 'medium',
-                    podcastTone: savedSettings.podcastTone ?? 'neutral',
-                    podcastLanguage: harmonizedLang.name,
-                    podcastCustomPrompt: savedSettings.podcastCustomPrompt ?? '',
-                    ttsProvider: savedSettings.ttsProvider ?? 'free',
-                    edgeVoiceGender: savedSettings.edgeVoiceGender ?? 'auto',
-                    edgeVoice: savedSettings.edgeVoice ?? 'auto',
-                    edgePitch: savedSettings.edgePitch ?? '+0Hz',
-                    edgeRate: savedSettings.edgeRate ?? 1.0,
-                    aiProvider: savedSettings.aiProvider || 'gemini',
-                    dailyNewsreelTimeHorizon: savedSettings.dailyNewsreelTimeHorizon ?? 24,
-                    usePublicationColors: savedSettings.usePublicationColors ?? true,
-                    // Email settings
-                    emailEnabled: savedSettings.emailEnabled ?? false,
-                    emailSmtpHost: savedSettings.emailSmtpHost ?? '',
-                    emailSmtpPort: savedSettings.emailSmtpPort ?? 587,
-                    emailSmtpSecure: savedSettings.emailSmtpSecure ?? false,
-                    emailSmtpUser: savedSettings.emailSmtpUser ?? '',
-                    emailSmtpPassword: savedSettings.emailSmtpPassword ?? '',
-                    emailFrom: savedSettings.emailFrom ?? '',
-                    emailTo: savedSettings.emailTo ?? '',
-                    emailSendTime: savedSettings.emailSendTime ?? '08:00',
-                    emailTimeHorizon: savedSettings.emailTimeHorizon ?? 12,
-                    // Reading Personality settings
-                    readingPersonality: savedSettings.readingPersonality ?? 'conversational-curator',
-                    autoSwitchEnabled: savedSettings.autoSwitchEnabled ?? false,
-                    autoSwitchTrigger: savedSettings.autoSwitchTrigger ?? 'manual',
-                    personalitySchedule: savedSettings.personalitySchedule ?? {
-                        enabled: false,
-                        morning: 'daily-brief',
-                        afternoon: 'conversational-curator',
-                        evening: 'deep-diver',
-                        night: 'focused-minimalist'
-                    }
-                });
-            }
+            isDataLoadedRef.current = true;
+            setIsDataLoaded(true);
         } catch (e) {
             console.error("Failed to load data:", e);
+            isDataLoadedRef.current = true;
+            setIsDataLoaded(true);
         }
     }, []);
 
@@ -523,7 +476,7 @@ function App() {
 
     // Auto-refresh logic (interval-based)
     useEffect(() => {
-        if (settings.autoRefreshInterval > 0) {
+        if (settings.autoRefreshInterval > 0 && isDataLoaded) {
             const intervalMs = settings.autoRefreshInterval * 60 * 1000;
             const intervalId = setInterval(() => {
                 handleRefresh();
@@ -531,12 +484,12 @@ function App() {
 
             return () => clearInterval(intervalId);
         }
-    }, [settings.autoRefreshInterval, feeds]);
+    }, [settings.autoRefreshInterval, isDataLoaded, feeds]);
 
-    // Auto-refresh on app launch
+    // Auto-refresh on app launch (gated on IndexedDB hydration)
     const hasRefreshedOnLaunch = useRef(false);
     useEffect(() => {
-        if (feeds.length > 0 && !hasRefreshedOnLaunch.current) {
+        if (isDataLoaded && feeds.length > 0 && !hasRefreshedOnLaunch.current) {
             hasRefreshedOnLaunch.current = true;
             // Small delay to let the UI settle first
             setTimeout(() => {
@@ -544,7 +497,7 @@ function App() {
                 handleRefresh();
             }, 1000);
         }
-    }, [feeds.length]);
+    }, [isDataLoaded, feeds.length]);
 
     // Data Integrity Check: Duplicate Feed IDs
     useEffect(() => {
@@ -568,78 +521,6 @@ function App() {
             storage.saveFeeds(newFeeds);
         }
     }, [feeds]);
-
-    // Data Integrity Check: Orphan Articles
-    useEffect(() => {
-        // Only run if we have both feeds and articles loaded
-        if (feeds.length === 0 || articles.length === 0) return;
-
-        const feedIds = new Set(feeds.map(f => f.id));
-        // Keep articles that either belong to an existing feed OR are saved
-        const validArticles = articles.filter(a => feedIds.has(a.feedId) || a.isSaved);
-
-        if (validArticles.length !== articles.length) {
-            console.log(`Removing ${articles.length - validArticles.length} orphan articles (preserved saved articles)`);
-            setArticles(validArticles);
-            storage.saveArticles(validArticles);
-        }
-    }, [feeds, articles.length]); // Run when feeds or article count changes
-
-    // Data Integrity Check: Backfill feedTitle
-    useEffect(() => {
-        if (feeds.length === 0 || articles.length === 0) return;
-
-        let hasChanges = false;
-        const feedMap = new Map(feeds.map(f => [f.id, f.title]));
-
-        const updatedArticles = articles.map(a => {
-            if (!a.feedTitle && feedMap.has(a.feedId)) {
-                hasChanges = true;
-                return { ...a, feedTitle: feedMap.get(a.feedId) };
-            }
-            return a;
-        });
-
-        if (hasChanges) {
-            console.log('Backfilling feed titles for existing articles');
-            setArticles(updatedArticles);
-            storage.saveArticles(updatedArticles);
-        }
-    }, [feeds, articles.length]);
-
-    // Data Integrity Check: Duplicate Article IDs (Cleanup for Internazionale collision bug)
-    useEffect(() => {
-        if (articles.length === 0) return;
-
-        const seenIds = new Set<string>();
-        const uniqueArticles: Article[] = [];
-        let hasDuplicates = false;
-
-        for (const article of articles) {
-            if (seenIds.has(article.id)) {
-                hasDuplicates = true;
-                // If ID is a duplicate, check if we can make it unique using the link
-                if (article.link) {
-                    const newId = `${article.feedId}-${window.btoa(encodeURIComponent(article.link))}`;
-                    if (!seenIds.has(newId)) {
-                        uniqueArticles.push({ ...article, id: newId });
-                        seenIds.add(newId);
-                        continue;
-                    }
-                }
-                console.warn(`Removing duplicate article ID: ${article.id}`);
-            } else {
-                seenIds.add(article.id);
-                uniqueArticles.push(article);
-            }
-        }
-
-        if (hasDuplicates) {
-            console.log(`Cleaned up duplicate articles. New count: ${uniqueArticles.length}`);
-            setArticles(uniqueArticles);
-            storage.saveArticles(uniqueArticles);
-        }
-    }, [articles.length]);
 
     // Newsreel Status Monitoring (global toolbar status)
     useEffect(() => {
@@ -724,8 +605,90 @@ function App() {
 
     const refreshAbortController = useRef<AbortController | null>(null);
 
+    const fetchFeedOrWebSource = useCallback(async (feed: Feed): Promise<{ feedArticles: Article[]; updatedFeed: Feed }> => {
+        if (feed.type === 'web') {
+            const ipcRenderer = (window as any).ipcRenderer;
+            if (!ipcRenderer) {
+                console.warn('Web Source scraping requires Electron backend.');
+                return { feedArticles: [], updatedFeed: { ...feed, lastFetched: new Date() } };
+            }
+            const result = await ipcRenderer.invoke('fetch-web-source', feed.url, {
+                useBrowserSession: feed.useBrowserSession,
+                cookieSession: feed.cookieSession,
+            });
+            if (!result.success || !result.data || !result.data.items) {
+                throw new Error(result.error || 'Failed to fetch Web Source');
+            }
+            const feedArticles: Article[] = result.data.items.map((item: any) => ({
+                id: `${feed.id}-${item.id}`,
+                feedId: feed.id,
+                feedTitle: result.data.siteTitle || feed.title,
+                title: item.title,
+                link: item.link,
+                contentSnippet: item.contentSnippet,
+                pubDate: item.pubDate ? new Date(item.pubDate) : new Date(),
+                creator: item.creator,
+                categories: item.categories || [],
+                isRead: false,
+                isWebSource: true,
+            }));
+            const nextIcon = result.data.faviconUrl && result.data.faviconUrl !== feed.icon
+                ? result.data.faviconUrl
+                : feed.icon;
+            return {
+                feedArticles,
+                updatedFeed: { ...feed, icon: nextIcon, lastFetched: new Date() },
+            };
+        }
+
+        const conditionalResult = await fetchFeedConditional(feed);
+        return {
+            feedArticles: conditionalResult.articles,
+            updatedFeed: {
+                ...feed,
+                etag: conditionalResult.etag ?? feed.etag,
+                lastModified: conditionalResult.lastModified ?? feed.lastModified,
+                lastFetched: new Date(),
+            },
+        };
+    }, []);
+
+    const commitFetchedBatch = useCallback(async (fetchedArticles: Article[], updatedFeeds: Feed[]) => {
+        const storedArticles = await storage.getArticlesAsync();
+        const feedsById = new Map(updatedFeeds.map(f => [f.id, f]));
+        const reconciled = reconcileFetchedArticles({
+            fetchedArticles,
+            existingArticles: storedArticles,
+            readStateMap: readStateRef.current,
+            feedsById,
+            retentionDays: settings.retentionPeriod,
+        });
+
+        mergeReadStatesIntoRef(reconciled.newReadStates);
+
+        // Sort descending by pubDate
+        reconciled.finalArticles.sort((a, b) => {
+            const dateA = a.pubDate ? new Date(a.pubDate).getTime() : 0;
+            const dateB = b.pubDate ? new Date(b.pubDate).getTime() : 0;
+            return dateB - dateA;
+        });
+
+        setArticles(reconciled.finalArticles);
+        setFeeds(updatedFeeds);
+
+        await storage.commitRefresh({
+            upsertedArticles: reconciled.finalArticles,
+            newBodies: reconciled.newOrUpdatedBodies,
+            updatedFeeds,
+            deletedIds: reconciled.deletedArticleIds,
+            newReadStates: reconciled.newReadStates,
+        });
+
+        return reconciled;
+    }, [settings.retentionPeriod, mergeReadStatesIntoRef]);
+
     const handleRefresh = useCallback(async () => {
-        if (feeds.length === 0) return;
+        if (!isDataLoadedRef.current || feeds.length === 0) return;
 
         // If already refreshing, abort the current operation
         if (isRefreshing) {
@@ -737,334 +700,60 @@ function App() {
         console.log('=== REFRESH STARTED ===');
         setIsRefreshing(true);
 
-        // Create new AbortController for this run
         refreshAbortController.current = new AbortController();
         const signal = refreshAbortController.current.signal;
 
+        const feedsSnapshot = [...feeds];
+        const updatedFeeds = [...feedsSnapshot];
         const fetchedArticles: Article[] = [];
-        const updatedFeeds = [...feeds];
 
-        for (let i = 0; i < feeds.length; i++) {
-            // Check for abort signal before fetching
-            if (signal.aborted) {
-                console.log('Refresh aborted.');
-                break;
-            }
-
+        await runWithConcurrency(feedsSnapshot, 6, signal, async (feed, index) => {
+            if (signal.aborted) return;
             try {
-                let feedArticles: Article[] = [];
-                if (feeds[i].type === 'web') {
-                    // Handle Web Source
-                    const ipcRenderer = (window as any).ipcRenderer;
-                    if (ipcRenderer) {
-                        const result = await ipcRenderer.invoke('fetch-web-source', feeds[i].url, {
-                            useBrowserSession: feeds[i].useBrowserSession,
-                            cookieSession: feeds[i].cookieSession
-                        });
-                        
-                        if (result.success && result.data && result.data.items) {
-                            // Convert ScrapedItem to Article
-                            feedArticles = result.data.items.map((item: any) => ({
-                                id: `${feeds[i].id}-${item.id}`, // Scope hash to this feed
-                                feedId: feeds[i].id,
-                                feedTitle: result.data.siteTitle || feeds[i].title,
-                                title: item.title,
-                                link: item.link,
-                                contentSnippet: item.contentSnippet,
-                                pubDate: item.pubDate ? new Date(item.pubDate) : new Date(),
-                                creator: item.creator,
-                                categories: item.categories || [],
-                                isRead: false,
-                                isWebSource: true
-                            }));
-                            
-                            // Try to update favicon if we discovered a better one
-                            if (result.data.faviconUrl && result.data.faviconUrl !== feeds[i].icon) {
-                                updatedFeeds[i] = { ...feeds[i], icon: result.data.faviconUrl };
-                            }
-                        } else {
-                            throw new Error(result.error || 'Failed to fetch Web Source');
-                        }
-                    } else {
-                        console.warn('Web Source scraping requires Electron backend.');
-                    }
-                } else {
-                    // Handle Standard RSS
-                    feedArticles = await fetchFeed(feeds[i]);
-                }
-
-                // Check for abort signal after fetching (before processing)
-                if (signal.aborted) break;
-
+                const { feedArticles, updatedFeed } = await fetchFeedOrWebSource(feed);
+                if (signal.aborted) return;
+                updatedFeeds[index] = updatedFeed;
                 fetchedArticles.push(...feedArticles);
-                updatedFeeds[i] = { ...(updatedFeeds[i] || feeds[i]), lastFetched: new Date() };
-                FeedHealthService.recordSuccess(feeds[i].id, feedArticles.length);
+                FeedHealthService.recordSuccess(feed.id, feedArticles.length);
             } catch (error: any) {
-                console.error(`Failed to refresh feed: ${feeds[i].title}`, error);
-                FeedHealthService.recordError(feeds[i].id, error?.message || 'Failed to fetch');
+                console.error(`Failed to refresh feed: ${feed.title}`, error);
+                FeedHealthService.recordError(feed.id, error?.message || 'Failed to fetch');
             }
-        }
+        });
 
-        // If aborted, stop here and clean up
         if (signal.aborted) {
             setIsRefreshing(false);
             return;
         }
 
-        // IMPORTANT: Read the LATEST articles from STORAGE, not from React state.
-        // This ensures we get the most up-to-date read/saved states, even if the user
-        // marked articles as read while the refresh fetch was in progress.
-        // This follows RavenReader's pattern of using storage as the single source of truth.
-        const storedArticles = await storage.getArticlesAsync();
-        const existingArticlesMap = new Map(storedArticles.map(a => [a.id, a]));
+        const reconciled = await commitFetchedBatch(fetchedArticles, updatedFeeds);
 
-        // Secondary Map for matching by Link (fallback if ID changes)
-        const existingArticlesLinkMap = new Map<string, Article>();
-        storedArticles.forEach(a => {
-            if (a.link) existingArticlesLinkMap.set(a.link, a);
-        });
-
-        console.log('=== REFRESH: Storage State ===');
-        console.log('[Refresh] Stored articles:', storedArticles.length,
-            'Read:', storedArticles.filter(a => a.isRead).length,
-            'Unread:', storedArticles.filter(a => !a.isRead).length);
-        console.log('[Refresh] Fetched articles:', fetchedArticles.length);
-
-        // Process fetched articles
-        let newCount = 0;
-        let matchedCount = 0;
-        let linkMatchedCount = 0;
-        const newlyDiscoveredArticles: Article[] = [];
-
-        const mergedArticles: Article[] = fetchedArticles.map(newArticle => {
-            let existing = existingArticlesMap.get(newArticle.id);
-            let matchedByLink = false;
-
-            // Fallback: Match by Link if ID match fails
-            if (!existing && newArticle.link) {
-                const linkMatch = existingArticlesLinkMap.get(newArticle.link);
-                // Verify the link match wasn't already consumed (removed from ID map)
-                if (linkMatch && existingArticlesMap.has(linkMatch.id)) {
-                    existing = linkMatch;
-                    matchedByLink = true;
-                }
-            }
-
-            if (existing) {
-                matchedCount++;
-                if (matchedByLink) linkMatchedCount++;
-
-                // Remove from map to track what's left (articles no longer in feed)
-                existingArticlesMap.delete(existing.id);
-                // Update content but preserve local state (isRead, isSaved)
-                return { ...newArticle, isRead: existing.isRead, isSaved: existing.isSaved };
-            }
-            newCount++;
-            newlyDiscoveredArticles.push(newArticle);
-            return newArticle;
-        });
-
-        console.log('[Refresh] Matched:', matchedCount, `(by Link: ${linkMatchedCount})`, 'New:', newCount,
-            'Remaining in storage (old):', existingArticlesMap.size);
-
-        if (newlyDiscoveredArticles.length > 0) {
+        if (reconciled.newlyDiscoveredArticles.length > 0) {
             NotificationService.send({
                 title: 'New Articles',
-                body: `You have ${newlyDiscoveredArticles.length} new article${newlyDiscoveredArticles.length > 1 ? 's' : ''}.`
+                body: `You have ${reconciled.newlyDiscoveredArticles.length} new article${reconciled.newlyDiscoveredArticles.length > 1 ? 's' : ''}.`
             });
-
-            // Check newly discovered articles for keyword alerts
-            KeywordAlertService.checkArticles(newlyDiscoveredArticles);
+            KeywordAlertService.checkArticles(reconciled.newlyDiscoveredArticles);
         }
 
-        // Add remaining existing articles (those that fell off the RSS feed)
-        // This ensures we don't delete articles just because they are old
-        mergedArticles.push(...Array.from(existingArticlesMap.values()));
-
-        // CRITICAL: Re-read the latest isRead/isSaved states from storage RIGHT NOW,
-        // BEFORE the retention policy runs. This catches any mark-as-read operations
-        // that happened while we were fetching feeds.
-        // Without this, the retention policy would use stale isRead states and might
-        // incorrectly delete articles that the user just marked as read.
-        const latestStoredArticles = await storage.getArticlesAsync();
-        const latestStatesMap = new Map(latestStoredArticles.map(a => [a.id, { isRead: a.isRead, isSaved: a.isSaved }]));
-
-        // Also build a link map for specific latest state lookup
-        const latestStatesLinkMap = new Map<string, { isRead: boolean, isSaved: boolean }>();
-        latestStoredArticles.forEach(a => {
-            if (a.link) latestStatesLinkMap.set(a.link, { isRead: a.isRead || false, isSaved: a.isSaved || false });
-        });
-
-        // Apply the latest read/saved states to our mergedArticles
-        const articlesWithLatestStates = mergedArticles.map(article => {
-            // Try matching by ID first
-            let latestState = latestStatesMap.get(article.id);
-
-            // Fallback to link match if not found directly
-            if (!latestState && article.link) {
-                latestState = latestStatesLinkMap.get(article.link);
-            }
-
-            if (latestState) {
-                // If the article exists in the latest storage, use the MOST READ state
-                // (if either our merge or the latest storage says it's read, keep it read)
-                return {
-                    ...article,
-                    isRead: article.isRead || latestState.isRead,
-                    isSaved: article.isSaved || latestState.isSaved
-                };
-            }
-            return article;
-        });
-
-        console.log('[Refresh] After applying latest states:',
-            'Read:', articlesWithLatestStates.filter(a => a.isRead).length,
-            'Unread:', articlesWithLatestStates.filter(a => !a.isRead).length);
-
-        // Apply retention policy (cleanup old read articles that have FALLEN OFF the RSS feed)
-        // We only delete articles that are:
-        // 1. Read (user has processed them)
-        // 2. Older than retention period
-        // 3. NOT in the current feed fetch (they've "fallen off" the RSS)
-        // If an article is still being served by the RSS, we keep it - otherwise it would
-        // just come back as "new unread" on the next refresh!
-        const retentionDays = settings.retentionPeriod;
-        let finalArticles = articlesWithLatestStates;
-
-        if (retentionDays && retentionDays > 0) {
-            const cutoffDate = new Date();
-            cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
-
-            // Create a set of article IDs that are currently in the RSS feed
-            const currentFeedArticleIds = new Set(fetchedArticles.map(a => a.id));
-
-            finalArticles = articlesWithLatestStates.filter(article => {
-                // ALWAYS keep saved articles
-                if (article.isSaved) return true;
-
-                // Keep unread articles (user hasn't processed them yet)
-                if (!article.isRead) return true;
-
-                // Keep articles that are still in the current RSS feed
-                // (even if they're old and read - deleting them would just bring them back)
-                if (currentFeedArticleIds.has(article.id)) return true;
-
-                // For read articles that have fallen off the RSS feed,
-                // check if they are within retention period
-                const pubDate = article.pubDate ? new Date(article.pubDate) : new Date();
-                return pubDate >= cutoffDate;
-            });
-
-            if (articlesWithLatestStates.length !== finalArticles.length) {
-                console.log(`Cleaned up ${articlesWithLatestStates.length - finalArticles.length} old articles that fell off feeds.`);
-            }
-        }
-
-        // Sort by date descending
-        finalArticles.sort((a, b) => {
-            const dateA = a.pubDate ? new Date(a.pubDate).getTime() : 0;
-            const dateB = b.pubDate ? new Date(b.pubDate).getTime() : 0;
-            return dateB - dateA;
-        });
-
-        console.log('=== REFRESH: Saving Final State ===');
-        console.log('[Refresh] Final articles:', finalArticles.length,
-            'Read:', finalArticles.filter(a => a.isRead).length,
-            'Unread:', finalArticles.filter(a => !a.isRead).length);
-
-        setArticles(finalArticles);
-        setFeeds(updatedFeeds);
-        await storage.saveArticlesAsync(finalArticles);
-        storage.saveFeeds(updatedFeeds);
         setIsRefreshing(false);
-        console.log('=== REFRESH COMPLETED ===');
-    }, [feeds, articles, isRefreshing, settings.retentionPeriod]);
+        console.log('=== REFRESH COMPLETED ===', {
+            total: reconciled.finalArticles.length,
+            newCount: reconciled.newlyDiscoveredArticles.length,
+        });
+    }, [feeds, isRefreshing, fetchFeedOrWebSource, commitFetchedBatch]);
 
     const handleRefreshSingleFeed = useCallback(async (feedId: string) => {
-        if (isRefreshing) return;
+        if (!isDataLoadedRef.current || isRefreshing) return;
 
         const feed = feeds.find(f => f.id === feedId);
         if (!feed) return;
 
         setIsRefreshing(true);
         try {
-            const feedArticles = await fetchFeed(feed);
-            const updatedFeed = { ...feed, lastFetched: new Date() };
-
-            // IMPORTANT: Read the LATEST articles from STORAGE, not from React state.
-            // This ensures we get the most up-to-date read/saved states, even if the user
-            // marked articles as read while the refresh fetch was in progress.
-            const storedArticles = await storage.getArticlesAsync();
-            const existingArticlesMap = new Map(storedArticles.map(a => [a.id, a]));
-
-            // Link fallback map
-            const existingArticlesLinkMap = new Map<string, Article>();
-            storedArticles.forEach(a => {
-                if (a.link) existingArticlesLinkMap.set(a.link, a);
-            });
-
-            // Process fetched articles
-            const mergedNewArticles: Article[] = feedArticles.map(newArticle => {
-                let existing = existingArticlesMap.get(newArticle.id);
-
-                // Fallback: Match by Link
-                if (!existing && newArticle.link) {
-                    existing = existingArticlesLinkMap.get(newArticle.link);
-                }
-                if (existing) {
-                    // Update content but preserve local state (isRead, isSaved)
-                    return { ...newArticle, isRead: existing.isRead, isSaved: existing.isSaved };
-                }
-                return newArticle;
-            });
-
-            // Remove old articles from this feed and add the new/updated ones
-            // Use storedArticles (from storage) for filtering
-            const otherArticles = storedArticles.filter(a => a.feedId !== feedId);
-            const allArticles = [...otherArticles, ...mergedNewArticles];
-
-            // Sort by date descending
-            allArticles.sort((a, b) => {
-                const dateA = a.pubDate ? new Date(a.pubDate).getTime() : 0;
-                const dateB = b.pubDate ? new Date(b.pubDate).getTime() : 0;
-                return dateB - dateA;
-            });
-
-            // Update feeds array
+            const { feedArticles, updatedFeed } = await fetchFeedOrWebSource(feed);
             const updatedFeeds = feeds.map(f => f.id === feedId ? updatedFeed : f);
-
-            // CRITICAL: Re-read the latest isRead/isSaved states from storage RIGHT BEFORE saving.
-            // This catches any mark-as-read operations that happened while we were fetching.
-            const latestStoredArticles = await storage.getArticlesAsync();
-            const latestStatesMap = new Map(latestStoredArticles.map(a => [a.id, { isRead: a.isRead || false, isSaved: a.isSaved || false }]));
-
-            // Link fallback map for latest states
-            const latestStatesLinkMap = new Map<string, { isRead: boolean, isSaved: boolean }>();
-            latestStoredArticles.forEach(a => {
-                if (a.link) latestStatesLinkMap.set(a.link, { isRead: a.isRead || false, isSaved: a.isSaved || false });
-            });
-
-            const articlesToSave = allArticles.map(article => {
-                let latestState = latestStatesMap.get(article.id);
-
-                if (!latestState && article.link) {
-                    latestState = latestStatesLinkMap.get(article.link);
-                }
-
-                if (latestState) {
-                    return {
-                        ...article,
-                        isRead: article.isRead || latestState.isRead,
-                        isSaved: article.isSaved || latestState.isSaved
-                    };
-                }
-                return article;
-            });
-
-            setArticles(articlesToSave);
-            setFeeds(updatedFeeds);
-            await storage.saveArticlesAsync(articlesToSave);
-            storage.saveFeeds(updatedFeeds);
+            await commitFetchedBatch(feedArticles, updatedFeeds);
             FeedHealthService.recordSuccess(feedId, feedArticles.length);
         } catch (error: any) {
             console.error(`Failed to refresh feed: ${feed.title}`, error);
@@ -1073,7 +762,7 @@ function App() {
         } finally {
             setIsRefreshing(false);
         }
-    }, [feeds, articles, isRefreshing]);
+    }, [feeds, isRefreshing, fetchFeedOrWebSource, commitFetchedBatch]);
 
     const handleAddFeed = async (url: string) => {
         // Check for duplicates
@@ -1105,14 +794,11 @@ function App() {
                 title: title || 'Untitled Feed',
                 url: finalUrl,
                 type: 'rss',
-                icon: iconUrl
+                icon: iconUrl,
+                lastFetched: new Date()
             };
 
-            setFeeds(prev => [...prev, newFeed]);
-            setArticles(prev => [...prev, ...feedArticles]);
-            storage.saveFeeds([...feeds, newFeed]);
-            storage.saveArticles([...articles, ...feedArticles]);
-
+            await commitFetchedBatch(feedArticles, [...feeds, newFeed]);
             return; // Success
         } catch (error: any) {
             console.error('Error adding feed:', error);
@@ -1135,7 +821,8 @@ function App() {
                                     title: result.data.siteTitle || 'Web Source',
                                     url,
                                     type: 'web',
-                                    icon: result.data.faviconUrl || await fetchFeedIcon(url)
+                                    icon: result.data.faviconUrl || await fetchFeedIcon(url),
+                                    lastFetched: new Date()
                                 };
                                 
                                 const feedArticles = result.data.items.map((item: any) => ({
@@ -1152,10 +839,7 @@ function App() {
                                     isWebSource: true
                                 }));
 
-                                setFeeds(prev => [...prev, newFeed]);
-                                setArticles(prev => [...prev, ...feedArticles]);
-                                storage.saveFeeds([...feeds, newFeed]);
-                                storage.saveArticles([...articles, ...feedArticles]);
+                                await commitFetchedBatch(feedArticles, [...feeds, newFeed]);
                                 return;
                             } else {
                                 alert(`Failed to extract anything from the page as a Web Source. Error: ${result.error}`);
@@ -1175,15 +859,18 @@ function App() {
 
     const handleRemoveFeed = (feedId: string) => {
         const updatedFeeds = feeds.filter(f => f.id !== feedId);
-
-        // Keep only articles that belong to the remaining feeds
+        const currentArticles = articlesRef.current;
         const remainingFeedIds = new Set(updatedFeeds.map(f => f.id));
-        const updatedArticles = articles.filter(a => remainingFeedIds.has(a.feedId));
+
+        // Preserve explicitly saved articles even when their feed is removed
+        const deletedIds = currentArticles
+            .filter(a => !remainingFeedIds.has(a.feedId) && !a.isSaved)
+            .map(a => a.id);
+        const updatedArticles = currentArticles.filter(a => remainingFeedIds.has(a.feedId) || a.isSaved);
 
         setFeeds(updatedFeeds);
         setArticles(updatedArticles);
-        storage.saveFeeds(updatedFeeds);
-        storage.saveArticles(updatedArticles);
+        storage.removeFeed(feedId, updatedArticles, deletedIds, updatedFeeds);
 
         if (selectedFeedId === feedId) {
             setSelectedFeedId(null);
@@ -1252,11 +939,12 @@ function App() {
             if (!article.isRead) {
                 // Use articlesRef.current to get the LATEST articles, avoiding stale closure issues
                 const currentArticles = articlesRef.current;
+                const target = currentArticles.find(a => a.id === article.id) || article;
                 const updatedArticles = currentArticles.map(a =>
                     a.id === article.id ? { ...a, isRead: true } : a
                 );
                 setArticles(updatedArticles);
-                storage.saveArticles(updatedArticles);
+                storage.markArticleRead({ ...target, isRead: true }, true, false).then(mergeReadStatesIntoRef);
             }
         }
     };
@@ -1270,9 +958,13 @@ function App() {
 
     const handleDeleteArticle = (articleId: string) => {
         if (confirm('Are you sure you want to delete this article?')) {
-            const updatedArticles = articles.filter(a => a.id !== articleId);
+            const currentArticles = articlesRef.current;
+            const target = currentArticles.find(a => a.id === articleId);
+            const updatedArticles = currentArticles.filter(a => a.id !== articleId);
             setArticles(updatedArticles);
-            storage.saveArticles(updatedArticles);
+            if (target) {
+                storage.deleteArticle(target).then(mergeReadStatesIntoRef);
+            }
 
             if (selectedArticle?.id === articleId) {
                 setSelectedArticle(null);
@@ -1288,33 +980,36 @@ function App() {
     const handleToggleRead = (articleId: string) => {
         // Use articlesRef.current to get the LATEST articles, avoiding stale closure issues
         const currentArticles = articlesRef.current;
+        const target = currentArticles.find(a => a.id === articleId);
+        if (!target) return;
+        const nextIsRead = !target.isRead;
         const updatedArticles = currentArticles.map(a =>
-            a.id === articleId ? { ...a, isRead: !a.isRead } : a
+            a.id === articleId ? { ...a, isRead: nextIsRead } : a
         );
         setArticles(updatedArticles);
-        storage.saveArticles(updatedArticles);
+        storage.markArticleRead({ ...target, isRead: nextIsRead }, nextIsRead, true).then(mergeReadStatesIntoRef);
     };
 
     const handleToggleSaved = (articleId: string) => {
         // Use articlesRef.current to get the LATEST articles, avoiding stale closure issues
         const currentArticles = articlesRef.current;
+        const target = currentArticles.find(a => a.id === articleId);
+        if (!target) return;
+        const nextIsSaved = !target.isSaved;
         const updatedArticles = currentArticles.map(a =>
-            a.id === articleId ? { ...a, isSaved: !a.isSaved } : a
+            a.id === articleId ? { ...a, isSaved: nextIsSaved } : a
         );
         setArticles(updatedArticles);
-        storage.saveArticles(updatedArticles);
+        storage.toggleArticleSaved({ ...target, isSaved: nextIsSaved }, nextIsSaved).then(mergeReadStatesIntoRef);
     };
 
-    const handleClearAllData = () => {
-        // Clear storage first
-        storage.saveFeeds([]);
-        storage.saveArticles([]);
-
-        // Force reload to ensure all state and running processes are cleared
+    const handleClearAllData = async () => {
+        await storage.clearAllDataAsync();
         window.location.reload();
     };
 
     const [searchQuery, setSearchQuery] = useState('');
+    const deferredSearchQuery = useDeferredValue(searchQuery);
 
     // Force clear selection when feed changes to prevent stuck articles
     useEffect(() => {
@@ -1327,8 +1022,8 @@ function App() {
         let filtered = articles;
 
         // Search query filtering - prioritize this to show results across all feeds
-        if (searchQuery.trim()) {
-            const query = searchQuery.toLowerCase();
+        if (deferredSearchQuery.trim()) {
+            const query = deferredSearchQuery.toLowerCase();
             filtered = filtered.filter(a =>
                 a.title.toLowerCase().includes(query) ||
                 a.contentSnippet?.toLowerCase().includes(query) ||
@@ -1359,7 +1054,7 @@ function App() {
         }
 
         return filtered;
-    }, [articles, selectedFeedId, searchQuery, selectedArticle]);
+    }, [articles, selectedFeedId, deferredSearchQuery]);
 
     const [sidebarWidth, setSidebarWidth] = useState(250);
     const [articleListWidth, setArticleListWidth] = useState(350);
@@ -1453,12 +1148,7 @@ function App() {
 
             if (addedCount > 0) {
                 const updatedFeeds = [...feeds, ...newFeeds];
-                const updatedArticles = [...articles, ...newArticles];
-
-                setFeeds(updatedFeeds);
-                setArticles(updatedArticles);
-                storage.saveFeeds(updatedFeeds);
-                storage.saveArticles(updatedArticles);
+                await commitFetchedBatch(newArticles, updatedFeeds);
                 alert(`Successfully imported ${addedCount} feeds.`);
             } else {
                 alert('No new feeds were imported (they might already exist or failed to load).');
@@ -1564,40 +1254,44 @@ function App() {
     };
 
     const handleMarkAllAsRead = () => {
-        // Use articlesRef.current to get the LATEST articles, avoiding stale closure issues
+        const now = Date.now();
         const currentArticles = articlesRef.current;
-        console.log('[MarkAllAsRead] Starting with', currentArticles.length, 'articles,',
-            currentArticles.filter(a => a.isRead).length, 'read,',
-            currentArticles.filter(a => !a.isRead).length, 'unread');
-
+        const newlyReadArticles = currentArticles
+            .filter(article => !article.isRead)
+            .map(article => ({ ...article, isRead: true }));
         const updatedArticles = currentArticles.map(article => ({
             ...article,
             isRead: true
         }));
-
-        console.log('[MarkAllAsRead] After marking:', updatedArticles.length, 'articles,',
-            updatedArticles.filter(a => a.isRead).length, 'read,',
-            updatedArticles.filter(a => !a.isRead).length, 'unread');
+        const updatedFeeds = feeds.map(feed => ({
+            ...feed,
+            markedReadAt: now
+        }));
 
         setArticles(updatedArticles);
-        storage.saveArticles(updatedArticles);
+        setFeeds(updatedFeeds);
+        storage.markAllRead(newlyReadArticles, updatedFeeds).then(mergeReadStatesIntoRef);
     };
 
     const handleMarkFeedAsRead = (feedId: string) => {
-        // Use articlesRef.current to get the LATEST articles, avoiding stale closure issues
+        const now = Date.now();
         const currentArticles = articlesRef.current;
-        console.log('[MarkFeedAsRead] Feed:', feedId, 'Starting with',
-            currentArticles.filter(a => a.feedId === feedId && !a.isRead).length, 'unread in feed');
-
+        const feedUpdatedArticles = currentArticles
+            .filter(article => article.feedId === feedId)
+            .map(article => ({ ...article, isRead: true }));
         const updatedArticles = currentArticles.map(article =>
             article.feedId === feedId ? { ...article, isRead: true } : article
         );
-
-        console.log('[MarkFeedAsRead] After marking:',
-            updatedArticles.filter(a => a.feedId === feedId && !a.isRead).length, 'unread in feed');
+        const updatedFeeds = feeds.map(feed =>
+            feed.id === feedId ? { ...feed, markedReadAt: now } : feed
+        );
+        const targetFeed = updatedFeeds.find(f => f.id === feedId);
 
         setArticles(updatedArticles);
-        storage.saveArticles(updatedArticles);
+        setFeeds(updatedFeeds);
+        if (targetFeed) {
+            storage.markFeedRead(feedUpdatedArticles, targetFeed).then(mergeReadStatesIntoRef);
+        }
     };
 
     return (
@@ -1651,16 +1345,18 @@ function App() {
                     />
                     {showDailyNewsreel && (
                         <div style={{ position: 'fixed', inset: 0, zIndex: 2000, background: 'var(--bg-primary)' }}>
-                            <Newsreel
-                                articles={getDailyNewsreelArticles(dailyNewsreelFeedId)}
-                                settings={settings}
-                                onClose={handleCloseDailyNewsreel}
-                                onArticleClick={handleArticleClick}
-                                isDailyNewsreel={true}
-                                sourceFeed={dailyNewsreelFeedId ? feeds.find(f => f.id === dailyNewsreelFeedId) || null : null}
-                                feeds={feeds}
-                                onSelectSourceFeed={(newFeedId) => setDailyNewsreelFeedId(newFeedId)}
-                            />
+                            <Suspense fallback={null}>
+                                <Newsreel
+                                    articles={getDailyNewsreelArticles(dailyNewsreelFeedId)}
+                                    settings={settings}
+                                    onClose={handleCloseDailyNewsreel}
+                                    onArticleClick={handleArticleClick}
+                                    isDailyNewsreel={true}
+                                    sourceFeed={dailyNewsreelFeedId ? feeds.find(f => f.id === dailyNewsreelFeedId) || null : null}
+                                    feeds={feeds}
+                                    onSelectSourceFeed={(newFeedId) => setDailyNewsreelFeedId(newFeedId)}
+                                />
+                            </Suspense>
                         </div>
                     )}
                 </>
@@ -1740,26 +1436,30 @@ function App() {
                         />
                         <div style={{ flex: 1, minWidth: 0 }}>
                             {showDailyNewsreel ? (
-                                <Newsreel
-                                    articles={getDailyNewsreelArticles(dailyNewsreelFeedId)}
-                                    settings={settings}
-                                    onClose={() => {
-                                        setShowDailyNewsreel(false);
-                                        setMobileView('articles');
-                                    }}
-                                    onArticleClick={handleArticleClick}
-                                    isDailyNewsreel={true}
-                                    sourceFeed={dailyNewsreelFeedId ? feeds.find(f => f.id === dailyNewsreelFeedId) || null : null}
-                                    feeds={feeds}
-                                    onSelectSourceFeed={(newFeedId) => setDailyNewsreelFeedId(newFeedId)}
-                                />
+                                <Suspense fallback={null}>
+                                    <Newsreel
+                                        articles={getDailyNewsreelArticles(dailyNewsreelFeedId)}
+                                        settings={settings}
+                                        onClose={() => {
+                                            setShowDailyNewsreel(false);
+                                            setMobileView('articles');
+                                        }}
+                                        onArticleClick={handleArticleClick}
+                                        isDailyNewsreel={true}
+                                        sourceFeed={dailyNewsreelFeedId ? feeds.find(f => f.id === dailyNewsreelFeedId) || null : null}
+                                        feeds={feeds}
+                                        onSelectSourceFeed={(newFeedId) => setDailyNewsreelFeedId(newFeedId)}
+                                    />
+                                </Suspense>
                             ) : showNewsreel ? (
-                                <Newsreel
-                                    articles={articles.filter(a => selectedArticleIds.has(a.id))}
-                                    settings={settings}
-                                    onClose={() => setShowNewsreel(false)}
-                                    onArticleClick={handleArticleClick}
-                                />
+                                <Suspense fallback={null}>
+                                    <Newsreel
+                                        articles={articles.filter(a => selectedArticleIds.has(a.id))}
+                                        settings={settings}
+                                        onClose={() => setShowNewsreel(false)}
+                                        onArticleClick={handleArticleClick}
+                                    />
+                                </Suspense>
                             ) : (
                                 <ArticleView
                                     article={selectedArticle}
@@ -1777,7 +1477,11 @@ function App() {
                             )}
                         </div>
                     </div>
-                    {showWelcomeTour && <WelcomeTour onComplete={handleWelcomeTourComplete} onSelectFirstArticle={handleSelectFirstArticleForTour} />}
+                    {showWelcomeTour && (
+                        <Suspense fallback={null}>
+                            <WelcomeTour onComplete={handleWelcomeTourComplete} onSelectFirstArticle={handleSelectFirstArticleForTour} />
+                        </Suspense>
+                    )}
 
                     {/* Newsreel background generation toast notification */}
                     {newsreelToast && (() => {
@@ -1832,16 +1536,18 @@ function App() {
 
             {/* Global Ask My Library AI Assistant */}
             {showAskLibrary && (
-                <AskLibrary
-                    articles={articles}
-                    feeds={feeds}
-                    settings={settings}
-                    onClose={() => setShowAskLibrary(false)}
-                    onSelectArticle={(article) => {
-                        handleSelectArticle(article);
-                        setShowAskLibrary(false);
-                    }}
-                />
+                <Suspense fallback={null}>
+                    <AskLibrary
+                        articles={articles}
+                        feeds={feeds}
+                        settings={settings}
+                        onClose={() => setShowAskLibrary(false)}
+                        onSelectArticle={(article) => {
+                            handleSelectArticle(article);
+                            setShowAskLibrary(false);
+                        }}
+                    />
+                </Suspense>
             )}
         </>
     );

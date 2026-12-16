@@ -1,39 +1,131 @@
 import { Feed, Article } from './types';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { MD5 } from 'crypto-js';
+import { cleanTextFast, extractFirstImageUrl } from './utils/textUtils';
+
+function enrichParsedArticles(articles: Article[]): Article[] {
+    return articles.map((a) => ({
+        ...a,
+        cleanTitle: a.cleanTitle || cleanTextFast(a.title),
+        cleanSnippet:
+            a.cleanSnippet ||
+            (a.contentSnippet ? cleanTextFast(a.contentSnippet).slice(0, 200) : undefined),
+        image: a.image || extractFirstImageUrl(a.content),
+    }));
+}
+
+export async function fetchFeedConditional(feed: Feed): Promise<{
+    articles: Article[];
+    notModified?: boolean;
+    etag?: string;
+    lastModified?: string;
+}> {
+    const details = await fetchFeedDetails(feed.url, feed.id, {
+        fallbackTitle: feed.title,
+        etag: feed.etag,
+        lastModified: feed.lastModified,
+        skipPaywallCascade: true,
+    });
+    return {
+        articles: details.articles,
+        notModified: details.notModified,
+        etag: details.etag,
+        lastModified: details.lastModified,
+    };
+}
 
 export async function fetchFeed(feed: Feed): Promise<Article[]> {
-    const { articles } = await fetchFeedDetails(feed.url, feed.id, { fallbackTitle: feed.title });
+    const { articles } = await fetchFeedConditional(feed);
     return articles;
 }
 
 export interface FetchFeedDetailsOptions {
     allowDiscovery?: boolean;
     fallbackTitle?: string;
+    etag?: string;
+    lastModified?: string;
+    skipPaywallCascade?: boolean;
 }
 
-async function fetchRawText(url: string): Promise<string> {
+interface RawFetchResponse {
+    text: string;
+    notModified?: boolean;
+    etag?: string;
+    lastModified?: string;
+}
+
+async function fetchRawResponse(
+    url: string,
+    options?: { etag?: string; lastModified?: string; skipPaywallCascade?: boolean }
+): Promise<RawFetchResponse> {
     if (typeof window !== 'undefined' && (window as any).ipcRenderer) {
-        const result = await (window as any).ipcRenderer.invoke('fetch-url', url);
+        const result = await (window as any).ipcRenderer.invoke('fetch-url', url, {
+            etag: options?.etag,
+            lastModified: options?.lastModified,
+            skipPaywallCascade: options?.skipPaywallCascade,
+        });
+        if (result?.notModified) {
+            return {
+                text: '',
+                notModified: true,
+                etag: result.etag || options?.etag,
+                lastModified: result.lastModified || options?.lastModified,
+            };
+        }
         if (result?.success === false) {
             throw new Error(result.error || 'Failed to fetch feed via IPC');
         }
-        return (typeof result === 'string') ? result : (result?.content || '');
+        const text = (typeof result === 'string') ? result : (result?.content || '');
+        return {
+            text,
+            etag: result?.etag,
+            lastModified: result?.lastModified,
+        };
     }
 
     if (Capacitor.isNativePlatform()) {
-        const response = await CapacitorHttp.get({ url });
+        const headers: Record<string, string> = {};
+        if (options?.etag) headers['If-None-Match'] = options.etag;
+        if (options?.lastModified) headers['If-Modified-Since'] = options.lastModified;
+        const response = await CapacitorHttp.get({ url, headers });
+        if (response.status === 304) {
+            return {
+                text: '',
+                notModified: true,
+                etag: response.headers?.['etag'] || options?.etag,
+                lastModified: response.headers?.['last-modified'] || options?.lastModified,
+            };
+        }
         if (response.status >= 400) {
             throw new Error(`Failed to fetch: ${response.status}`);
         }
-        return typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+        return {
+            text: typeof response.data === 'string' ? response.data : JSON.stringify(response.data),
+            etag: response.headers?.['etag'] || response.headers?.['ETag'],
+            lastModified: response.headers?.['last-modified'] || response.headers?.['Last-Modified'],
+        };
     }
 
-    const response = await fetch(url);
+    const fetchHeaders: Record<string, string> = {};
+    if (options?.etag) fetchHeaders['If-None-Match'] = options.etag;
+    if (options?.lastModified) fetchHeaders['If-Modified-Since'] = options.lastModified;
+    const response = await fetch(url, { headers: fetchHeaders });
+    if (response.status === 304) {
+        return {
+            text: '',
+            notModified: true,
+            etag: response.headers.get('etag') || options?.etag,
+            lastModified: response.headers.get('last-modified') || options?.lastModified,
+        };
+    }
     if (!response.ok) {
         throw new Error(`Failed to fetch: ${response.status} ${response.statusText}`);
     }
-    return await response.text();
+    return {
+        text: await response.text(),
+        etag: response.headers.get('etag') || undefined,
+        lastModified: response.headers.get('last-modified') || undefined,
+    };
 }
 
 function decodeHtmlText(html: string): string {
@@ -204,7 +296,14 @@ export async function fetchFeedDetails(
     url: string,
     feedId: string,
     options?: FetchFeedDetailsOptions
-): Promise<{ title: string; articles: Article[]; resolvedUrl?: string }> {
+): Promise<{
+    title: string;
+    articles: Article[];
+    resolvedUrl?: string;
+    notModified?: boolean;
+    etag?: string;
+    lastModified?: string;
+}> {
     const allowDiscovery = options?.allowDiscovery !== false;
     const normalizedUrl = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
 
@@ -225,7 +324,24 @@ export async function fetchFeedDetails(
             }
         }
 
-        const text = await fetchRawText(targetUrl);
+        const rawResponse = await fetchRawResponse(targetUrl, {
+            etag: options?.etag,
+            lastModified: options?.lastModified,
+            skipPaywallCascade: options?.skipPaywallCascade,
+        });
+
+        if (rawResponse.notModified) {
+            return {
+                title: options?.fallbackTitle || 'Untitled Feed',
+                articles: [],
+                resolvedUrl: targetUrl,
+                notModified: true,
+                etag: rawResponse.etag,
+                lastModified: rawResponse.lastModified,
+            };
+        }
+
+        const text = rawResponse.text;
 
         // Try parsing as JSON first (JSON Feed or WordPress REST API posts)
         try {
@@ -234,8 +350,10 @@ export async function fetchFeedDetails(
                 const feedTitle = json.title || options?.fallbackTitle || 'Untitled Feed';
                 return {
                     title: feedTitle,
-                    articles: parseJSONFeed(json, feedId, feedTitle),
-                    resolvedUrl: targetUrl
+                    articles: enrichParsedArticles(parseJSONFeed(json, feedId, feedTitle)),
+                    resolvedUrl: targetUrl,
+                    etag: rawResponse.etag,
+                    lastModified: rawResponse.lastModified,
                 };
             }
             if (isWordPressPostsArray(json)) {
@@ -248,8 +366,10 @@ export async function fetchFeedDetails(
                 const feedTitle = options?.fallbackTitle || fallbackHost;
                 return {
                     title: feedTitle,
-                    articles: parseWordPressPosts(json, feedId, feedTitle),
-                    resolvedUrl: targetUrl
+                    articles: enrichParsedArticles(parseWordPressPosts(json, feedId, feedTitle)),
+                    resolvedUrl: targetUrl,
+                    etag: rawResponse.etag,
+                    lastModified: rawResponse.lastModified,
                 };
             }
         } catch (e) {
@@ -289,7 +409,13 @@ export async function fetchFeedDetails(
             articles = parseRSSFeed(xml, feedId, title);
         }
 
-        return { title, articles, resolvedUrl: targetUrl };
+        return {
+            title,
+            articles: enrichParsedArticles(articles),
+            resolvedUrl: targetUrl,
+            etag: rawResponse.etag,
+            lastModified: rawResponse.lastModified,
+        };
 
     } catch (error) {
         console.error(`Error fetching feed ${normalizedUrl}:`, error);

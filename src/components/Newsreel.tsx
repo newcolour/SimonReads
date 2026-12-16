@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { Newspaper, Mic, Loader, X, Volume2, RotateCw, FileDown, Pause, Play } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -11,8 +11,9 @@ import { getNewsreelState, subscribeToNewsreel, generateNewsreelInBackground, cl
 import { scoreAndSortArticles, buildNewsreelScoringPrompt } from '../services/newsreelRankingService';
 import { cleanTextForTTS } from '../utils/ttsCleanUtils';
 import { getLanguageConfig } from '../utils/languageUtils';
-import AIPodcast from './AIPodcast';
 import './Newsreel.css';
+
+const AIPodcast = lazy(() => import('./AIPodcast'));
 
 interface NewsreelProps {
     articles: Article[];
@@ -910,12 +911,14 @@ export default function Newsreel({
                 ) : null}
             </div>
             {showAIPodcast && summary && (
-                <AIPodcast
-                    articleTitle={isDailyNewsreel ? (sourceFeed ? `Daily Newsreel: ${sourceFeed.title}` : 'Daily Newsreel') : 'Newsreel Summary'}
-                    articleContent={summary}
-                    settings={effectiveSettings}
-                    onClose={() => setShowAIPodcast(false)}
-                />
+                <Suspense fallback={null}>
+                    <AIPodcast
+                        articleTitle={isDailyNewsreel ? (sourceFeed ? `Daily Newsreel: ${sourceFeed.title}` : 'Daily Newsreel') : 'Newsreel Summary'}
+                        articleContent={summary}
+                        settings={effectiveSettings}
+                        onClose={() => setShowAIPodcast(false)}
+                    />
+                </Suspense>
             )}
         </div>
     );

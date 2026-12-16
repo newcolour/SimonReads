@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, lazy, Suspense } from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.tsx'
 import SummaryWindow from './components/SummaryWindow.tsx'
 import { AudioPlayerProvider } from './contexts/AudioPlayerContext.tsx'
 import MiniPlayer from './components/MiniPlayer.tsx'
-import DriveMode from './components/DriveMode.tsx'
 import './index.css'
+
+const DriveMode = lazy(() => import('./components/DriveMode.tsx'));
 
 // Simple hash-based routing
 function RootComponent() {
@@ -34,7 +35,9 @@ function RootComponent() {
         <AudioPlayerProvider>
             <App />
             <MiniPlayer />
-            <DriveMode />
+            <Suspense fallback={null}>
+                <DriveMode />
+            </Suspense>
         </AudioPlayerProvider>
     );
 }

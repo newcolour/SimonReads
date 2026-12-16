@@ -84,6 +84,28 @@ export default function ModernLayout({
 
     const [feedSort, setFeedSort] = useState<'alpha-asc' | 'alpha-desc' | 'newest' | 'oldest'>('newest');
 
+    const feedById = useMemo(() => {
+        const map = new Map<string, Feed>();
+        for (const f of feeds) map.set(f.id, f);
+        return map;
+    }, [feeds]);
+
+    const { latestByFeed, unreadByFeed } = useMemo(() => {
+        const latest = new Map<string, number>();
+        const unread = new Map<string, number>();
+        for (const art of articles) {
+            const time = art.pubDate ? new Date(art.pubDate).getTime() : 0;
+            const prev = latest.get(art.feedId) || 0;
+            if (time > prev) {
+                latest.set(art.feedId, time);
+            }
+            if (!art.isRead) {
+                unread.set(art.feedId, (unread.get(art.feedId) || 0) + 1);
+            }
+        }
+        return { latestByFeed: latest, unreadByFeed: unread };
+    }, [articles]);
+
     const sortedFeeds = useMemo(() => {
         return [...feeds].sort((a, b) => {
             if (feedSort === 'alpha-asc') {
@@ -93,25 +115,14 @@ export default function ModernLayout({
                 return b.title.localeCompare(a.title);
             }
 
-            // Helper to get latest article timestamp for a feed
-            const getLastDate = (feedId: string) => {
-                const feedArticles = articles.filter(art => art.feedId === feedId);
-                if (feedArticles.length === 0) return 0;
-                // Use reduce instead of spread Math.max to avoid stack overflow with many articles
-                return feedArticles.reduce((max, art) => {
-                    const time = new Date(art.pubDate || 0).getTime();
-                    return time > max ? time : max;
-                }, 0);
-            };
-
-            const dateA = getLastDate(a.id);
-            const dateB = getLastDate(b.id);
+            const dateA = latestByFeed.get(a.id) || 0;
+            const dateB = latestByFeed.get(b.id) || 0;
 
             if (feedSort === 'newest') return dateB - dateA;
             if (feedSort === 'oldest') return dateA - dateB;
             return 0;
         });
-    }, [feeds, articles, feedSort]);
+    }, [feeds, latestByFeed, feedSort]);
 
     // Memoized sorted articles (prevents mutation and ensures consistent order)
     const sortedArticles = useMemo(() => {
@@ -288,7 +299,8 @@ export default function ModernLayout({
     };
 
     const getArticleImage = (article: Article): string | null => {
-        // Try to extract image from content
+        if (article.image) return article.image;
+        // Fallback: extract image from content if present in memory
         if (article.content) {
             const imgMatch = article.content.match(/<img[^>]+src=["']([^"']+)["']/i);
             if (imgMatch) return imgMatch[1];
@@ -301,7 +313,7 @@ export default function ModernLayout({
     };
 
     const getFeedIcon = (article: Article): string => {
-        const feed = feeds.find(f => f.id === article.feedId);
+        const feed = feedById.get(article.feedId);
         if (feed?.icon) return feed.icon;
 
         try {
@@ -395,7 +407,7 @@ export default function ModernLayout({
                                 onClick={onOpenAskLibrary}
                                 title="Ask AI Library"
                             >
-                                <Sparkles size={28} style={{ color: '#a855f7' }} />
+                                <Sparkles size={28} />
                             </button>
                         )}
 
@@ -405,7 +417,7 @@ export default function ModernLayout({
                                 onClick={onOpenDriveMode}
                                 title="Drive Time Player"
                             >
-                                <Gauge size={28} style={{ color: '#38bdf8' }} />
+                                <Gauge size={28} />
                             </button>
                         )}
 
@@ -495,7 +507,7 @@ export default function ModernLayout({
                                 onClick={onOpenAskLibrary}
                                 title="Ask My Library (Cmd+Shift+K)"
                             >
-                                <Sparkles size={22} style={{ color: '#a855f7' }} />
+                                <Sparkles size={22} />
                                 {sidebarExpanded && <span>Ask AI</span>}
                             </button>
                         )}
@@ -506,7 +518,7 @@ export default function ModernLayout({
                                 onClick={onOpenDriveMode}
                                 title="Drive Time Audio Player"
                             >
-                                <Gauge size={22} style={{ color: '#38bdf8' }} />
+                                <Gauge size={22} />
                                 {sidebarExpanded && <span>Drive Time</span>}
                             </button>
                         )}
@@ -690,7 +702,7 @@ export default function ModernLayout({
                         </div>
                         <div className="feeds-grid">
                             {sortedFeeds.map(feed => {
-                                const unreadCount = articles.filter(a => a.feedId === feed.id && !a.isRead).length;
+                                const unreadCount = unreadByFeed.get(feed.id) || 0;
                                 return (
                                     <div
                                         key={feed.id}

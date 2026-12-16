@@ -135,12 +135,12 @@
 }
 
 .mini-player-btn.drive-mode-btn {
-    color: var(--accent-primary);
+    color: var(--text-secondary);
 }
 
 .mini-player-btn.drive-mode-btn:hover {
-    background: rgba(56, 189, 248, 0.15);
-    color: var(--accent-hover);
+    background: var(--bg-hover);
+    color: var(--text-primary);
 }
 
 .mini-player-btn.close {

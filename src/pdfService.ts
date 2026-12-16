@@ -1,7 +1,19 @@
-import jsPDF from 'jspdf';
+import type jsPDF from 'jspdf';
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Article, AppSettings, ArticleRanking } from './types';
+
+async function hydrateMissingPdfBodies(articles: Article[]): Promise<Article[]> {
+    const missingIds = articles.filter(a => !a.content).map(a => a.id);
+    if (missingIds.length === 0 || typeof indexedDB === 'undefined') return articles;
+    try {
+        const { storage } = await import('./storage');
+        const bodies = await storage.getArticleContents(missingIds);
+        return articles.map(a => (a.content ? a : { ...a, content: bodies.get(a.id) }));
+    } catch {
+        return articles;
+    }
+}
 
 interface RankedArticle {
     article: Article;
@@ -26,8 +38,10 @@ export async function generateNewspaperPDF(
 
         console.log(`Starting PDF generation for ${articles.length} articles`);
 
+        const hydratedArticles = await hydrateMissingPdfBodies(articles);
+
         // Step 1: Rank articles by importance (using cache if available)
-        const rankedArticles = await rankArticlesByImportance(articles, settings, cachedRankings);
+        const rankedArticles = await rankArticlesByImportance(hydratedArticles, settings, cachedRankings);
         console.log(`Ranked ${rankedArticles.length} articles`);
 
         if (rankedArticles.length === 0) {
@@ -42,7 +56,8 @@ export async function generateNewspaperPDF(
         await new Promise(resolve => setTimeout(resolve, 500));
 
         // Step 4: Generate PDF
-        const pdf = new jsPDF({
+        const { default: JsPDF } = await import('jspdf');
+        const pdf = new JsPDF({
             orientation: 'portrait',
             unit: 'mm',
             format: 'a4'
@@ -738,11 +753,13 @@ export async function generateNewsreelPDF(
         console.log(`Parsed ${sections.length} sections from newsreel`);
 
         // Extract one image per section
-        await extractSectionImages(sections, articles);
+        const hydratedForImages = await hydrateMissingPdfBodies(articles);
+        await extractSectionImages(sections, hydratedForImages);
         console.log('Section images extracted');
 
         // Generate PDF
-        const pdf = new jsPDF({
+        const { default: JsPDF } = await import('jspdf');
+        const pdf = new JsPDF({
             orientation: 'portrait',
             unit: 'mm',
             format: 'a4'

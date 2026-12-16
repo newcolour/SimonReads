@@ -12,6 +12,9 @@ export interface Feed {
     cookieSession?: string; // Encrypted cookie string
     useBrowserSession?: boolean; // Use Electron hidden BrowserWindow
     paywallMethodSucceeded?: string; // e.g. "cookie", "browser", "amp", "archive", "partial"
+    markedReadAt?: number; // Epoch ms watermark when user marked feed as read
+    etag?: string; // HTTP ETag for conditional feed refresh
+    lastModified?: string; // HTTP Last-Modified for conditional feed refresh
 }
 
 export interface MediaEnclosure {
@@ -43,6 +46,8 @@ export interface Article {
     image?: string; // Episode artwork URL
     categories?: string[];
     isWebSource?: boolean; // True if scraped from a raw webpage
+    cleanTitle?: string; // Pre-cleaned title without HTML entities
+    cleanSnippet?: string; // Pre-cleaned short summary snippet
 }
 
 export type Theme = 'system' | 'dark' | 'light' | 'sepia' | 'black' | 'nord' | 'solarized-dark' | 'dracula' | 'gruvbox' | 'tokyo-night' | 'sorcerer' | 'warm';

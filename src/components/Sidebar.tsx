@@ -429,14 +429,32 @@ export default function Sidebar({
         setNewFeedTitle(feed.title);
     };
 
+    const { totalUnread, savedCount, unreadByFeed } = useMemo(() => {
+        let unreadTotal = 0;
+        let savedTotal = 0;
+        const byFeed = new Map<string, number>();
+
+        for (const a of articles) {
+            if (a.isSaved) {
+                savedTotal++;
+            }
+            if (!a.isRead) {
+                unreadTotal++;
+                byFeed.set(a.feedId, (byFeed.get(a.feedId) || 0) + 1);
+            }
+        }
+
+        return { totalUnread: unreadTotal, savedCount: savedTotal, unreadByFeed: byFeed };
+    }, [articles]);
+
     const getUnreadCount = (feedId: string | null) => {
         if (feedId === null) {
-            return articles.filter(a => !a.isRead).length;
+            return totalUnread;
         }
         if (feedId === 'read') {
             return 0;
         }
-        return articles.filter(a => a.feedId === feedId && !a.isRead).length;
+        return unreadByFeed.get(feedId) || 0;
     };
 
     // Context menu handlers
@@ -756,7 +774,6 @@ export default function Sidebar({
                         onClick={() => { setTooltip(null); onOpenAskLibrary(); }}
                         onMouseEnter={(e) => handleMouseEnter(e, "Ask My Library (Cmd+Shift+K)")}
                         onMouseLeave={handleMouseLeave}
-                        style={{ color: '#a855f7' }}
                     >
                         <Sparkles size={15} />
                     </button>
@@ -767,7 +784,6 @@ export default function Sidebar({
                         onClick={() => { setTooltip(null); onOpenDriveMode(); }}
                         onMouseEnter={(e) => handleMouseEnter(e, "Drive Time Audio Player")}
                         onMouseLeave={handleMouseLeave}
-                        style={{ color: '#38bdf8' }}
                     >
                         <Gauge size={15} />
                     </button>
@@ -925,8 +941,8 @@ export default function Sidebar({
                                         >
                                             <Star size={16} />
                                             <span className="feed-title">Saved Articles</span>
-                                            {articles.filter(a => a.isSaved).length > 0 && (
-                                                <span className="unread-count saved-count">{articles.filter(a => a.isSaved).length}</span>
+                                            {savedCount > 0 && (
+                                                <span className="unread-count saved-count">{savedCount}</span>
                                             )}
                                         </div>
                                     </div>

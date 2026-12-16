@@ -1,6 +1,6 @@
-import JSZip from 'jszip';
 import { Article } from '../types';
 import { downloadFile } from '../exportService';
+import { storage } from '../storage';
 
 export interface EpubOptions {
     title?: string;
@@ -59,6 +59,11 @@ export async function exportArticlesToEpub(
         throw new Error('No articles to export.');
     }
 
+    const missingIds = articles.filter(a => !a.content).map(a => a.id);
+    const hydratedBodies = missingIds.length > 0 ? await storage.getArticleContents(missingIds) : new Map<string, string>();
+    const hydratedArticles = articles.map(a => (a.content ? a : { ...a, content: hydratedBodies.get(a.id) }));
+
+    const { default: JSZip } = await import('jszip');
     const zip = new JSZip();
 
     const title = options.title || `SimonReads Digest - ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
@@ -195,7 +200,7 @@ pre {
     ];
     const tocEntries: { id: string; title: string; href: string }[] = [];
 
-    articles.forEach((article, index) => {
+    hydratedArticles.forEach((article, index) => {
         const chapterId = `chapter_${index + 1}`;
         const filename = `${chapterId}.xhtml`;
         const articleTitle = article.title || 'Untitled Article';

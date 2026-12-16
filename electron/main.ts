@@ -34,10 +34,54 @@ const getEmailScheduler = async () => {
   return emailSchedulerModule;
 };
 
-// Storage file path
+// Storage paths: keep legacy DATA_FILE read-only for v4 compatibility; write compact split configs in v5
 const DATA_FILE = path.join(app.getPath('userData'), 'data.json');
+const CONFIG_FILES: Record<string, string> = {
+  settings: path.join(app.getPath('userData'), 'settings.json'),
+  feeds: path.join(app.getPath('userData'), 'feeds.json'),
+};
+const configCache = new Map<string, any>();
 
-// Helper to read data
+async function readConfigAsync(key: string): Promise<any> {
+  if (configCache.has(key)) {
+    return configCache.get(key);
+  }
+  const filePath = CONFIG_FILES[key];
+  if (!filePath) return null;
+  try {
+    const raw = await fs.promises.readFile(filePath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    configCache.set(key, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeConfigAsync(key: string, value: any): Promise<boolean> {
+  const filePath = CONFIG_FILES[key];
+  if (!filePath) return false;
+  configCache.set(key, value);
+  try {
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmpPath, JSON.stringify(value), 'utf-8');
+    await fs.promises.rename(tmpPath, filePath);
+    return true;
+  } catch (e) {
+    console.error(`Error writing config ${key}:`, e);
+    return false;
+  }
+}
+
+ipcMain.handle('read-config', async (_event, key: string) => {
+  return readConfigAsync(key);
+});
+
+ipcMain.handle('write-config', async (_event, { key, value }: { key: string; value: any }) => {
+  return writeConfigAsync(key, value);
+});
+
+// Helper to read legacy v4 data.json (used only for non-destructive v4->v5 migration or v4 fallback)
 function readData() {
   try {
     if (fs.existsSync(DATA_FILE)) {
@@ -49,10 +93,10 @@ function readData() {
   return {};
 }
 
-// Helper to write data
+// Helper to write legacy v4 data
 function writeData(data: any) {
   try {
-    fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+    fs.writeFileSync(DATA_FILE, JSON.stringify(data));
   } catch (e) {
     console.error('Error writing data:', e);
   }
@@ -90,9 +134,23 @@ ipcMain.handle('ping', async () => {
   return 'pong';
 });
 
+// In-memory LRU cache for proxied images (max 80 images or 25 MB)
+const IMAGE_CACHE_MAX_ENTRIES = 80;
+const IMAGE_CACHE_MAX_BYTES = 25 * 1024 * 1024;
+const imageProxyCache = new Map<string, { dataUrl: string; sizeBytes: number }>();
+let imageProxyCacheBytes = 0;
+
 // Image proxy handler - fetches images with proper headers to bypass hotlink protection
-ipcMain.handle('proxy-image', async (event, imageUrl: string) => {
+ipcMain.handle('proxy-image', async (_event, imageUrl: string) => {
   try {
+    const cached = imageProxyCache.get(imageUrl);
+    if (cached) {
+      // Promote to most-recently-used
+      imageProxyCache.delete(imageUrl);
+      imageProxyCache.set(imageUrl, cached);
+      return { success: true, dataUrl: cached.dataUrl };
+    }
+
     // Extract the origin from the image URL to use as referer
     const urlObj = new URL(imageUrl);
     const referer = `${urlObj.protocol}//${urlObj.hostname}/`;
@@ -120,6 +178,24 @@ ipcMain.handle('proxy-image', async (event, imageUrl: string) => {
           const buffer = Buffer.concat(chunks);
           const base64 = buffer.toString('base64');
           const dataUrl = `data:${contentType};base64,${base64}`;
+          const sizeBytes = dataUrl.length;
+
+          if (sizeBytes > 0 && sizeBytes < 5 * 1024 * 1024) {
+            imageProxyCache.set(imageUrl, { dataUrl, sizeBytes });
+            imageProxyCacheBytes += sizeBytes;
+
+            while (
+              imageProxyCache.size > IMAGE_CACHE_MAX_ENTRIES ||
+              imageProxyCacheBytes > IMAGE_CACHE_MAX_BYTES
+            ) {
+              const oldestKey = imageProxyCache.keys().next().value;
+              if (!oldestKey) break;
+              const evicted = imageProxyCache.get(oldestKey);
+              if (evicted) imageProxyCacheBytes -= evicted.sizeBytes;
+              imageProxyCache.delete(oldestKey);
+            }
+          }
+
           resolve({ success: true, dataUrl });
         });
 
@@ -853,8 +929,8 @@ ipcMain.handle('create-summary-window', async (event, { summary, articleTitle, a
     let theme = passedTheme;
     let settings = passedSettings;
     if (!theme || !settings) {
-      const appData = readData();
-      const storedSettings = appData['rss-reader-settings'] || {};
+      const configSettings = await readConfigAsync('settings');
+      const storedSettings = configSettings || (readData()['rss-reader-settings'] || {});
       theme = theme || storedSettings.theme || 'dark';
       settings = settings || storedSettings;
     }
@@ -1242,7 +1318,7 @@ ipcMain.handle('fetch-web-source', async (event, url, settings = {}) => {
   }
 });
 
-ipcMain.handle('fetch-url', async (event, url) => {
+ipcMain.handle('fetch-url', async (_event, url: string, options?: { etag?: string; lastModified?: string; skipPaywallCascade?: boolean }) => {
   try {
     console.log(`Fetching URL content: ${url}`);
 
@@ -1267,14 +1343,29 @@ ipcMain.handle('fetch-url', async (event, url) => {
       request.setHeader('Connection', 'keep-alive');
 
       if (cookieHeader) request.setHeader('Cookie', cookieHeader);
+      if (options?.etag) request.setHeader('If-None-Match', options.etag);
+      if (options?.lastModified) request.setHeader('If-Modified-Since', options.lastModified);
 
       let responseData = '';
 
       request.on('response', (response) => {
+        if (response.statusCode === 304) {
+          const rawEtag = response.headers['etag'];
+          const rawLastMod = response.headers['last-modified'];
+          resolve({
+            success: true,
+            notModified: true,
+            status: 304,
+            etag: (Array.isArray(rawEtag) ? rawEtag[0] : rawEtag) || options?.etag,
+            lastModified: (Array.isArray(rawLastMod) ? rawLastMod[0] : rawLastMod) || options?.lastModified,
+          });
+          return;
+        }
+
         // If we get specific error codes that imply blocking, resolve with failure to trigger fallback
         if (response.statusCode === 403 || response.statusCode === 503 || response.statusCode === 429) {
           console.log(`Primary fetch blocked: ${response.statusCode}`);
-          resolve({ success: false, error: `Status ${response.statusCode}`, attemptFallback: true });
+          resolve({ success: false, error: `Status ${response.statusCode}`, attemptFallback: !options?.skipPaywallCascade });
           return;
         }
 
@@ -1283,12 +1374,17 @@ ipcMain.handle('fetch-url', async (event, url) => {
           return;
         }
 
+        const rawEtag = response.headers['etag'];
+        const rawLastMod = response.headers['last-modified'];
+        const etag = Array.isArray(rawEtag) ? rawEtag[0] : rawEtag;
+        const lastModified = Array.isArray(rawLastMod) ? rawLastMod[0] : rawLastMod;
+
         response.on('data', (chunk) => {
           responseData += chunk.toString();
         });
 
         response.on('end', () => {
-          resolve({ success: true, content: responseData });
+          resolve({ success: true, content: responseData, etag, lastModified });
         });
 
         response.on('error', (error: Error) => {
@@ -1303,13 +1399,17 @@ ipcMain.handle('fetch-url', async (event, url) => {
       request.end();
     });
 
+    if (result.notModified) {
+      return result;
+    }
+
     // If primary fetch failed with a blocking status, or if successful but content looks like a captcha/challenge
-    if (result.attemptFallback || (result.success && (
+    if (!options?.skipPaywallCascade && (result.attemptFallback || (result.success && (
       result.content.includes('cf-challenge') ||
       result.content.includes('Just a moment...') ||
       result.content.includes('security check') ||
       result.content.length < 500 // Too short to be real article
-    ))) {
+    )))) {
       console.log('Detected blocking or challenge, initiating Paywall Bypass Cascade...');
       
       try {
@@ -1366,6 +1466,9 @@ ipcMain.handle('fetch-url', async (event, url) => {
 
   } catch (error) {
     console.error(`Error fetching URL ${url}:`, error);
+    if (options?.skipPaywallCascade) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
     // Try fallback on general error too
     return await fetchUrlViaWindow(url);
   }

@@ -1,24 +1,17 @@
 import { useState, useRef, useEffect, useMemo, memo } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDistanceToNow } from 'date-fns';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { Headphones, Video, ChevronLeft, Share2, Copy, Trash2, Globe, CheckCircle, Circle, Star, Eye, EyeOff, ListPlus, Check, Newspaper } from 'lucide-react';
 import { Article, AppSettings } from '../types';
-import { useAudioPlayer } from '../contexts/AudioPlayerContext';
+import { useAudioQueue } from '../contexts/AudioPlayerContext';
 import { generateHashtags } from '../summaryService';
 import { usePersonalityConfig } from '../hooks/usePersonality';
 import { generateInlineSummary, calculateImportanceScore, shuffleArray, getPlayfulMicrocopy } from '../personalityUtils';
 import { PersonalityConfig } from '../personalityConfig';
+import { cleanTextFast } from '../utils/textUtils';
 import './ArticleList.css';
 import '../components/Personality.css';
-
-// Helper to strip HTML tags and decode entities from titles
-const cleanTitle = (title: string): string => {
-    if (!title) return '';
-    // Create temp element to decode HTML entities and strip tags
-    const temp = document.createElement('div');
-    temp.innerHTML = title;
-    return temp.textContent || temp.innerText || title;
-};
 
 interface ArticleItemProps {
     article: Article;
@@ -33,7 +26,7 @@ interface ArticleItemProps {
 }
 
 const ArticleItem = memo(({ article, isSelected, isMultiSelected, onSelect, onContextMenu, onToggleSaved, settings, personalityConfig, allowInlineSummary }: ArticleItemProps) => {
-    const { addToQueue, queue, removeFromQueue } = useAudioPlayer();
+    const { addToQueue, queue, removeFromQueue } = useAudioQueue();
     const isQueued = article.enclosure ? queue.some(t => t.url === article.enclosure?.url) : false;
     const [inlineSummary, setInlineSummary] = useState<string>('');
     const [importanceScore, setImportanceScore] = useState<number>(50);
@@ -67,45 +60,30 @@ const ArticleItem = memo(({ article, isSelected, isMultiSelected, onSelect, onCo
 
     // Generate inline summary for Conversational Curator
     useEffect(() => {
-        console.log('📊 [ArticleList] Effect triggered for article:', article.id, {
-            showInlineSummary: personalityConfig.showInlineSummary,
-            allowInlineSummary,
-            isVisible,
-            hasExistingSummary: !!inlineSummary
-        });
-
         if (personalityConfig.showInlineSummary && allowInlineSummary && isVisible && !inlineSummary) {
-            // Check if AI is configured
             const isOllama = (settings.aiProvider || 'gemini') === 'ollama';
             const hasApiKey = Boolean(settings.geminiApiKey || settings.openaiApiKey || settings.claudeApiKey);
             const isAIConfigured = isOllama || hasApiKey;
 
             if (!isAIConfigured) {
-                console.warn('❌ [ArticleList] Inline summaries require an AI API key or local Ollama configured in Settings → AI');
                 return;
             }
 
-            console.log('🚀 [ArticleList] Starting inline summary generation for article:', article.id);
             setLoadingSummary(true);
             generateInlineSummary(article, settings, personalityConfig.maxSummaryLines || 3)
                 .then(summary => {
-                    console.log('✅ [ArticleList] Summary received for article:', article.id, 'length:', summary.length);
                     setInlineSummary(summary);
                     setLoadingSummary(false);
                 })
                 .catch((error) => {
-                    console.error('❌ [ArticleList] Failed to generate inline summary:', error);
-                    console.error('❌ [ArticleList] Error stack:', error?.stack);
+                    console.error('Failed to generate inline summary:', error);
                     setLoadingSummary(false);
-                    // Fallback to snippet
                     if (article.contentSnippet) {
-                        const fallback = article.contentSnippet.slice(0, 240) + '...';
-                        console.log('📝 [ArticleList] Using fallback snippet, length:', fallback.length);
-                        setInlineSummary(fallback);
+                        setInlineSummary((article.cleanSnippet || cleanTextFast(article.contentSnippet)).slice(0, 240) + '...');
                     }
                 });
         }
-    }, [article.id, personalityConfig.showInlineSummary, allowInlineSummary, isVisible, settings.aiProvider, settings.geminiApiKey, settings.geminiModel, settings.openaiApiKey, settings.claudeApiKey, settings.ollamaUrl, settings.ollamaModel, inlineSummary, article.contentSnippet]);
+    }, [article.id, personalityConfig.showInlineSummary, allowInlineSummary, isVisible, settings.aiProvider, settings.geminiApiKey, settings.geminiModel, settings.openaiApiKey, settings.claudeApiKey, settings.ollamaUrl, settings.ollamaModel, inlineSummary, article.contentSnippet, article.cleanSnippet]);
 
     // Calculate importance score for Daily Brief
     useEffect(() => {
@@ -159,7 +137,7 @@ const ArticleItem = memo(({ article, isSelected, isMultiSelected, onSelect, onCo
                         <Globe size={14} />
                     </span>
                 )}
-                {cleanTitle(article.title)}
+                {article.cleanTitle || cleanTextFast(article.title)}
 
                 {/* Importance Badge (Daily Brief) */}
                 {personalityConfig.showImportanceScore && (
@@ -215,8 +193,8 @@ const ArticleItem = memo(({ article, isSelected, isMultiSelected, onSelect, onCo
                     {loadingSummary ? 'Generating friendly summary...' : inlineSummary}
                 </div>
             ) : (
-                article.contentSnippet && (
-                    <p className="article-snippet">{cleanTitle(article.contentSnippet).slice(0, 150)}...</p>
+                (article.cleanSnippet || article.contentSnippet) && (
+                    <p className="article-snippet">{(article.cleanSnippet || cleanTextFast(article.contentSnippet)).slice(0, 150)}...</p>
                 )
             )}
 
@@ -296,7 +274,8 @@ export default function ArticleList({
     isFeedSelected = false,
     onOpenFeedNewsreel
 }: ArticleListProps) {
-    const { addToQueue } = useAudioPlayer();
+    const { addToQueue } = useAudioQueue();
+    const listScrollRef = useRef<HTMLDivElement>(null);
     // Get personality configuration
     const personalityConfig = usePersonalityConfig(settings.readingPersonality);
 
@@ -373,6 +352,13 @@ export default function ArticleList({
     const unreadCount = useMemo(() => {
         return articles.filter(article => !article.isRead).length;
     }, [articles]);
+
+    const rowVirtualizer = useVirtualizer({
+        count: filteredArticles.length,
+        getScrollElement: () => listScrollRef.current,
+        estimateSize: () => 116,
+        overscan: 8,
+    });
 
     // Context menu handlers
     const handleContextMenu = (e: React.MouseEvent, article: Article) => {
@@ -603,7 +589,7 @@ export default function ArticleList({
                     <div className="playful-header">{playfulMessage}</div>
                 )}
             </div>
-            <div className="article-list-content">
+            <div ref={listScrollRef} className="article-list-content">
                 {filteredArticles.length === 0 ? (
                     <div className="empty-state">
                         <p>{showUnreadOnly ? 'No unread articles.' : 'No articles found.'}</p>
@@ -612,20 +598,43 @@ export default function ArticleList({
                         </p>
                     </div>
                 ) : (
-                    filteredArticles.map((article) => (
-                        <ArticleItem
-                            key={article.id}
-                            article={article}
-                            isSelected={selectedArticle?.id === article.id}
-                            isMultiSelected={selectedArticleIds.has(article.id)}
-                            onSelect={onSelectArticle}
-                            onContextMenu={handleContextMenu}
-                            onToggleSaved={onToggleSaved}
-                            settings={settings}
-                            personalityConfig={personalityConfig}
-                            allowInlineSummary={isFeedSelected}
-                        />
-                    ))
+                    <div
+                        style={{
+                            height: `${rowVirtualizer.getTotalSize()}px`,
+                            width: '100%',
+                            position: 'relative',
+                        }}
+                    >
+                        {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                            const article = filteredArticles[virtualRow.index];
+                            return (
+                                <div
+                                    key={article.id}
+                                    data-index={virtualRow.index}
+                                    ref={rowVirtualizer.measureElement}
+                                    style={{
+                                        position: 'absolute',
+                                        top: 0,
+                                        left: 0,
+                                        width: '100%',
+                                        transform: `translateY(${virtualRow.start}px)`,
+                                    }}
+                                >
+                                    <ArticleItem
+                                        article={article}
+                                        isSelected={selectedArticle?.id === article.id}
+                                        isMultiSelected={selectedArticleIds.has(article.id)}
+                                        onSelect={onSelectArticle}
+                                        onContextMenu={handleContextMenu}
+                                        onToggleSaved={onToggleSaved}
+                                        settings={settings}
+                                        personalityConfig={personalityConfig}
+                                        allowInlineSummary={isFeedSelected}
+                                    />
+                                </div>
+                            );
+                        })}
+                    </div>
                 )}
             </div>
 

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useRef, useCallback, useEffect } from 'react';
+import React, { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo } from 'react';
 
 export interface AudioTrack {
     id?: string;
@@ -11,11 +11,8 @@ export interface AudioTrack {
     type?: 'podcast' | 'tts';
 }
 
-interface AudioPlayerState {
+interface AudioQueueState {
     currentTrack: AudioTrack | null;
-    isPlaying: boolean;
-    currentTime: number;
-    duration: number;
     volume: number;
     isMuted: boolean;
     playbackRate: number;
@@ -24,7 +21,13 @@ interface AudioPlayerState {
     isDriveModeOpen: boolean;
 }
 
-interface AudioPlayerContextValue extends AudioPlayerState {
+interface AudioTimeState {
+    isPlaying: boolean;
+    currentTime: number;
+    duration: number;
+}
+
+export interface AudioQueueContextValue extends AudioQueueState {
     play: (track: AudioTrack) => void;
     pause: () => void;
     resume: () => void;
@@ -48,23 +51,47 @@ interface AudioPlayerContextValue extends AudioPlayerState {
     closeDriveMode: () => void;
 }
 
-const AudioPlayerContext = createContext<AudioPlayerContextValue | null>(null);
+export interface AudioPlayerContextValue extends AudioQueueContextValue, AudioTimeState {}
 
-export function useAudioPlayer() {
-    const context = useContext(AudioPlayerContext);
+const AudioQueueContext = createContext<AudioQueueContextValue | null>(null);
+const AudioTimeContext = createContext<AudioTimeState | null>(null);
+
+/**
+ * Subscribe only to queue, track, volume, and controls — never re-renders on `timeupdate`.
+ */
+export function useAudioQueue(): AudioQueueContextValue {
+    const context = useContext(AudioQueueContext);
     if (!context) {
-        throw new Error('useAudioPlayer must be used within an AudioPlayerProvider');
+        throw new Error('useAudioQueue must be used within an AudioPlayerProvider');
     }
     return context;
 }
 
+/**
+ * Subscribe only to fast-changing playback time/duration/isPlaying updates.
+ */
+export function useAudioTime(): AudioTimeState {
+    const context = useContext(AudioTimeContext);
+    if (!context) {
+        throw new Error('useAudioTime must be used within an AudioPlayerProvider');
+    }
+    return context;
+}
+
+/**
+ * Backward-compatible combined hook for player widgets that show elapsed/remaining time.
+ */
+export function useAudioPlayer(): AudioPlayerContextValue {
+    return {
+        ...useAudioQueue(),
+        ...useAudioTime(),
+    };
+}
+
 export function AudioPlayerProvider({ children }: { children: React.ReactNode }) {
     const audioRef = useRef<HTMLAudioElement>(null);
-    const [state, setState] = useState<AudioPlayerState>({
+    const [queueState, setQueueState] = useState<AudioQueueState>({
         currentTrack: null,
-        isPlaying: false,
-        currentTime: 0,
-        duration: 0,
         volume: 1,
         isMuted: false,
         playbackRate: 1,
@@ -72,17 +99,21 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         queueIndex: -1,
         isDriveModeOpen: false,
     });
+    const [timeState, setTimeState] = useState<AudioTimeState>({
+        isPlaying: false,
+        currentTime: 0,
+        duration: 0,
+    });
 
-    const stateRef = useRef(state);
-    stateRef.current = state;
+    const queueStateRef = useRef(queueState);
+    queueStateRef.current = queueState;
 
     const playTrackInternal = useCallback((track: AudioTrack, index?: number) => {
         const audio = audioRef.current;
         if (!audio) return;
 
-        const current = stateRef.current;
+        const current = queueStateRef.current;
 
-        // If it's the same track and already loaded, resume
         if (current.currentTrack?.url === track.url && audio.src.includes(track.url)) {
             audio.play().catch(e => console.warn('Audio resume failed:', e));
             return;
@@ -94,32 +125,38 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         audio.playbackRate = current.playbackRate;
         audio.play().catch(e => console.warn('Audio play failed:', e));
 
-        setState(prev => ({
+        setQueueState(prev => ({
             ...prev,
             currentTrack: track,
             queueIndex: typeof index === 'number' ? index : prev.queue.findIndex(t => t.url === track.url),
+        }));
+        setTimeState({
             currentTime: 0,
             duration: 0,
             isPlaying: true,
-        }));
+        });
     }, []);
 
     const playNext = useCallback(() => {
-        const { queue, queueIndex } = stateRef.current;
+        const { queue, queueIndex } = queueStateRef.current;
         if (queue.length === 0) return;
 
         const nextIndex = queueIndex + 1;
         if (nextIndex < queue.length) {
             playTrackInternal(queue[nextIndex], nextIndex);
         } else {
-            // Reached end of queue
-            setState(prev => ({ ...prev, isPlaying: false }));
+            setTimeState(prev => ({ ...prev, isPlaying: false }));
         }
     }, [playTrackInternal]);
 
     const playPrevious = useCallback(() => {
-        const { queue, queueIndex } = stateRef.current;
+        const { queue, queueIndex } = queueStateRef.current;
         if (queue.length === 0) return;
+
+        if (audioRef.current && audioRef.current.currentTime > 3) {
+            audioRef.current.currentTime = 0;
+            return;
+        }
 
         const prevIndex = queueIndex - 1;
         if (prevIndex >= 0) {
@@ -127,35 +164,33 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         }
     }, [playTrackInternal]);
 
-    // Set up audio event listeners
     useEffect(() => {
         const audio = audioRef.current;
         if (!audio) return;
 
         const handleTimeUpdate = () => {
-            setState(prev => ({ ...prev, currentTime: audio.currentTime }));
+            setTimeState(prev => ({ ...prev, currentTime: audio.currentTime }));
         };
 
         const handleLoadedMetadata = () => {
-            setState(prev => ({ ...prev, duration: audio.duration }));
+            setTimeState(prev => ({ ...prev, duration: audio.duration }));
         };
 
         const handleEnded = () => {
-            // Auto-advance to next track in queue!
-            const { queue, queueIndex } = stateRef.current;
+            const { queue, queueIndex } = queueStateRef.current;
             if (queue.length > 0 && queueIndex < queue.length - 1) {
                 playNext();
             } else {
-                setState(prev => ({ ...prev, isPlaying: false }));
+                setTimeState(prev => ({ ...prev, isPlaying: false }));
             }
         };
 
         const handlePlay = () => {
-            setState(prev => ({ ...prev, isPlaying: true }));
+            setTimeState(prev => ({ ...prev, isPlaying: true }));
         };
 
         const handlePause = () => {
-            setState(prev => ({ ...prev, isPlaying: false }));
+            setTimeState(prev => ({ ...prev, isPlaying: false }));
         };
 
         audio.addEventListener('timeupdate', handleTimeUpdate);
@@ -179,10 +214,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             id: track.id || track.articleId || `track_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`
         };
 
-        // Add to queue if not already present
-        setState(prev => {
+        setQueueState(prev => {
             const existsIndex = prev.queue.findIndex(t => t.url === normalizedTrack.url);
-            let newQueue = [...prev.queue];
+            const newQueue = [...prev.queue];
             let newIndex = existsIndex;
 
             if (existsIndex === -1) {
@@ -206,8 +240,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             id: track.id || track.articleId || `track_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`
         };
 
-        setState(prev => {
-            // If already in queue, don't duplicate
+        setQueueState(prev => {
             if (prev.queue.some(t => t.url === normalizedTrack.url)) {
                 return prev;
             }
@@ -219,12 +252,16 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }, []);
 
     const addTracksToQueue = useCallback((tracks: AudioTrack[]) => {
-        setState(prev => {
+        setQueueState(prev => {
             const existingUrls = new Set(prev.queue.map(t => t.url));
-            const newTracks = tracks.filter(t => !existingUrls.has(t.url)).map(t => ({
-                ...t,
-                id: t.id || t.articleId || `track_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`
-            }));
+            const newTracks = tracks
+                .filter(t => !existingUrls.has(t.url))
+                .map(t => ({
+                    ...t,
+                    id: t.id || t.articleId || `track_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`
+                }));
+
+            if (newTracks.length === 0) return prev;
             return {
                 ...prev,
                 queue: [...prev.queue, ...newTracks]
@@ -233,14 +270,13 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }, []);
 
     const removeFromQueue = useCallback((index: number) => {
-        setState(prev => {
+        setQueueState(prev => {
             const newQueue = prev.queue.filter((_, i) => i !== index);
             let newQueueIndex = prev.queueIndex;
 
             if (index < prev.queueIndex) {
                 newQueueIndex -= 1;
             } else if (index === prev.queueIndex) {
-                // If removing currently playing track, clamp or reset
                 newQueueIndex = Math.min(newQueueIndex, newQueue.length - 1);
             }
 
@@ -253,7 +289,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }, []);
 
     const clearQueue = useCallback(() => {
-        setState(prev => ({
+        setQueueState(prev => ({
             ...prev,
             queue: prev.currentTrack ? [prev.currentTrack] : [],
             queueIndex: prev.currentTrack ? 0 : -1
@@ -261,14 +297,14 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }, []);
 
     const playQueueIndex = useCallback((index: number) => {
-        const { queue } = stateRef.current;
+        const { queue } = queueStateRef.current;
         if (index >= 0 && index < queue.length) {
             playTrackInternal(queue[index], index);
         }
     }, [playTrackInternal]);
 
     const reorderQueue = useCallback((startIndex: number, endIndex: number) => {
-        setState(prev => {
+        setQueueState(prev => {
             const result = Array.from(prev.queue);
             const [removed] = result.splice(startIndex, 1);
             result.splice(endIndex, 0, removed);
@@ -291,21 +327,21 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }, []);
 
     const openDriveMode = useCallback(() => {
-        setState(prev => ({ ...prev, isDriveModeOpen: true }));
+        setQueueState(prev => ({ ...prev, isDriveModeOpen: true }));
     }, []);
 
     const closeDriveMode = useCallback(() => {
-        setState(prev => ({ ...prev, isDriveModeOpen: false }));
+        setQueueState(prev => ({ ...prev, isDriveModeOpen: false }));
     }, []);
 
     const pause = useCallback(() => {
         audioRef.current?.pause();
-        setState(prev => ({ ...prev, isPlaying: false }));
+        setTimeState(prev => ({ ...prev, isPlaying: false }));
     }, []);
 
     const resume = useCallback(() => {
         audioRef.current?.play().catch(e => console.warn('Resume error:', e));
-        setState(prev => ({ ...prev, isPlaying: true }));
+        setTimeState(prev => ({ ...prev, isPlaying: true }));
     }, []);
 
     const stop = useCallback(() => {
@@ -315,14 +351,16 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
             audio.currentTime = 0;
             audio.src = '';
         }
-        setState(prev => ({
+        setQueueState(prev => ({
             ...prev,
             currentTrack: null,
+            queueIndex: -1
+        }));
+        setTimeState({
             isPlaying: false,
             currentTime: 0,
             duration: 0,
-            queueIndex: -1
-        }));
+        });
     }, []);
 
     const seek = useCallback((time: number) => {
@@ -337,15 +375,15 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         if (audio) {
             audio.volume = volume;
         }
-        setState(prev => ({ ...prev, volume, isMuted: volume === 0 }));
+        setQueueState(prev => ({ ...prev, volume, isMuted: volume === 0 }));
     }, []);
 
     const toggleMute = useCallback(() => {
         const audio = audioRef.current;
         if (audio) {
-            audio.muted = !stateRef.current.isMuted;
+            audio.muted = !queueStateRef.current.isMuted;
         }
-        setState(prev => ({ ...prev, isMuted: !prev.isMuted }));
+        setQueueState(prev => ({ ...prev, isMuted: !prev.isMuted }));
     }, []);
 
     const skip = useCallback((seconds: number) => {
@@ -360,38 +398,64 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         if (audio) {
             audio.playbackRate = rate;
         }
-        setState(prev => ({ ...prev, playbackRate: rate }));
+        setQueueState(prev => ({ ...prev, playbackRate: rate }));
     }, []);
 
+    const queueContextValue = useMemo<AudioQueueContextValue>(
+        () => ({
+            ...queueState,
+            play,
+            pause,
+            resume,
+            stop,
+            seek,
+            setVolume,
+            toggleMute,
+            skip,
+            setPlaybackRate,
+            audioRef,
+            addToQueue,
+            addTracksToQueue,
+            removeFromQueue,
+            clearQueue,
+            playNext,
+            playPrevious,
+            playQueueIndex,
+            reorderQueue,
+            openDriveMode,
+            closeDriveMode,
+        }),
+        [
+            queueState,
+            play,
+            pause,
+            resume,
+            stop,
+            seek,
+            setVolume,
+            toggleMute,
+            skip,
+            setPlaybackRate,
+            addToQueue,
+            addTracksToQueue,
+            removeFromQueue,
+            clearQueue,
+            playNext,
+            playPrevious,
+            playQueueIndex,
+            reorderQueue,
+            openDriveMode,
+            closeDriveMode,
+        ]
+    );
+
     return (
-        <AudioPlayerContext.Provider
-            value={{
-                ...state,
-                play,
-                pause,
-                resume,
-                stop,
-                seek,
-                setVolume,
-                toggleMute,
-                skip,
-                setPlaybackRate,
-                audioRef,
-                addToQueue,
-                addTracksToQueue,
-                removeFromQueue,
-                clearQueue,
-                playNext,
-                playPrevious,
-                playQueueIndex,
-                reorderQueue,
-                openDriveMode,
-                closeDriveMode
-            }}
-        >
-            {children}
-            {/* Global audio element - hidden but always mounted */}
-            <audio ref={audioRef} style={{ display: 'none' }} />
-        </AudioPlayerContext.Provider>
+        <AudioQueueContext.Provider value={queueContextValue}>
+            <AudioTimeContext.Provider value={timeState}>
+                {children}
+                {/* Global audio element - hidden but always mounted */}
+                <audio ref={audioRef} style={{ display: 'none' }} />
+            </AudioTimeContext.Provider>
+        </AudioQueueContext.Provider>
     );
 }

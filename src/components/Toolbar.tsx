@@ -1,9 +1,8 @@
 import { Settings, RefreshCw, X, Download, Newspaper, Trash2, BarChart3, Activity, Sparkles, BookOpen, Gauge, Volume2, Square } from 'lucide-react';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { AppSettings, Feed, Article, EdgeVoiceInfo } from '../types';
 import { exportToOPML, exportToJSON, downloadFile } from '../exportService';
-import { downloadArticlesAsEpub } from '../services/epubService';
 import PersonalitySelector from './PersonalitySelector';
 import { safeFetch } from '../utils/fetchUtils';
 import { applyFontSettings } from '../utils/fontUtils';
@@ -11,10 +10,10 @@ import { SUPPORTED_LANGUAGES, getLanguageConfig, EDGE_VOICE_PREVIEW_SAMPLES, res
 import { TTSService } from '../services/ttsService';
 import './Toolbar.css';
 
-import HelpSection from './HelpSection';
-import KeywordAlerts from './KeywordAlerts';
-import ReadingStatsView from './ReadingStats';
-import FeedHealth from './FeedHealth';
+const HelpSection = lazy(() => import('./HelpSection'));
+const KeywordAlerts = lazy(() => import('./KeywordAlerts'));
+const ReadingStatsView = lazy(() => import('./ReadingStats'));
+const FeedHealth = lazy(() => import('./FeedHealth'));
 import packageJson from '../../package.json';
 
 const FONTS = [
@@ -464,6 +463,7 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
 
     const handleExportEpub = async () => {
         try {
+            const { downloadArticlesAsEpub } = await import('../services/epubService');
             const targetArticles = articles.filter(a => !a.isRead).length > 0
                 ? articles.filter(a => !a.isRead)
                 : articles;
@@ -676,7 +676,9 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
 
                             <div className="setting-divider"></div>
 
-                            <KeywordAlerts />
+                            <Suspense fallback={<div style={{ padding: '16px', color: 'var(--text-secondary)' }}>Loading...</div>}>
+                                <KeywordAlerts />
+                            </Suspense>
 
                             <div className="setting-divider"></div>
 
@@ -1830,7 +1832,9 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                     )}
 
                     {activeTab === 'help' && (
-                        <HelpSection />
+                        <Suspense fallback={<div style={{ padding: '16px', color: 'var(--text-secondary)' }}>Loading...</div>}>
+                            <HelpSection />
+                        </Suspense>
                     )}
                 </div>
                 {
@@ -1874,7 +1878,6 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                                 className="icon-btn drive-mode-btn"
                                 onClick={onOpenDriveMode}
                                 data-tooltip="Drive Time Audio Player"
-                                style={{ color: '#38bdf8' }}
                             >
                                 <Gauge size={18} />
                             </button>
@@ -1933,17 +1936,21 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
             </div>
             {createPortal(modal, document.body)}
             {showReadingStats && createPortal(
-                <ReadingStatsView
-                    onClose={() => setShowReadingStats(false)}
-                    feedTitles={Object.fromEntries(feeds.map(f => [f.id, f.title]))}
-                />,
+                <Suspense fallback={null}>
+                    <ReadingStatsView
+                        onClose={() => setShowReadingStats(false)}
+                        feedTitles={Object.fromEntries(feeds.map(f => [f.id, f.title]))}
+                    />
+                </Suspense>,
                 document.body
             )}
             {showFeedHealth && createPortal(
-                <FeedHealth
-                    feeds={feeds}
-                    onClose={() => setShowFeedHealth(false)}
-                />,
+                <Suspense fallback={null}>
+                    <FeedHealth
+                        feeds={feeds}
+                        onClose={() => setShowFeedHealth(false)}
+                    />
+                </Suspense>,
                 document.body
             )}
         </>
