@@ -1,6 +1,7 @@
 import { AppSettings, Feed } from './types';
-import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Capacitor } from '@capacitor/core';
 import { safeFetch } from './utils/fetchUtils';
+import { FEED_ACCEPT_HEADER, fetchRawResponse } from './rssService';
 
 export interface FeedSuggestion {
     title: string;
@@ -21,22 +22,15 @@ export async function validateFeed(url: string): Promise<boolean> {
     try {
         let text = '';
 
-        // Use ipcRenderer if available (in Electron) to bypass CORS
-        if ((window as any).ipcRenderer) {
-            const result = await (window as any).ipcRenderer.invoke('fetch-url', url);
-            if (result.success === false) {
-                return false;
-            }
-            text = (typeof result === 'string') ? result : result.content;
-        } else if (Capacitor.isNativePlatform()) {
-            const response = await CapacitorHttp.get({ url: url });
-            text = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+        if ((window as any).ipcRenderer || Capacitor.isNativePlatform()) {
+            const raw = await fetchRawResponse(url, { skipPaywallCascade: true });
+            text = raw.text;
         } else {
             // Web fallback - may fail due to CORS
             try {
                 const response = await safeFetch(url, {
                     method: 'GET',
-                    headers: { 'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml' }
+                    headers: { Accept: FEED_ACCEPT_HEADER }
                 });
                 if (!response.ok) return false;
                 text = await response.text();

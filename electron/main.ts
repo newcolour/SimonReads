@@ -1318,86 +1318,176 @@ ipcMain.handle('fetch-web-source', async (event, url, settings = {}) => {
   }
 });
 
-ipcMain.handle('fetch-url', async (_event, url: string, options?: { etag?: string; lastModified?: string; skipPaywallCascade?: boolean }) => {
+const FEED_ACCEPT_HEADER =
+  'application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, application/feed+json;q=0.7, application/json;q=0.6, */*;q=0.5';
+const FEED_USER_AGENT = 'SimonReads/5.0 (+https://github.com/newcolour/SimonReads)';
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+const FEED_FALLBACK_STATUSES = new Set([401, 403, 406, 429, 503]);
+
+function isBotChallengeBody(content?: string): boolean {
+  if (!content) return false;
+  const trimmed = content.trimStart();
+  if (
+    trimmed.startsWith('<?xml') ||
+    trimmed.startsWith('<rss') ||
+    trimmed.startsWith('<feed') ||
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[')
+  ) {
+    return false;
+  }
+  const head = trimmed.slice(0, 4096);
+  return (
+    head.includes('cf-challenge') ||
+    head.includes('challenge-platform') ||
+    head.includes('<title>Just a moment...</title>') ||
+    head.includes('<title>Checking your browser...</title>') ||
+    (trimmed.length < 10000 && head.includes('security check'))
+  );
+}
+
+type FetchUrlOptions = {
+  etag?: string;
+  lastModified?: string;
+  skipPaywallCascade?: boolean;
+  isFeedRequest?: boolean;
+};
+
+async function performNetFetch(
+  url: string,
+  mode: 'feed-primary' | 'feed-browser-fallback' | 'article',
+  options?: FetchUrlOptions
+): Promise<any> {
+  let cookieHeader = '';
+  if (mode !== 'feed-primary') {
+    const cookies = await session.defaultSession.cookies.get({ url });
+    cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+  }
+
+  return new Promise((resolve) => {
+    const requestOptions: Electron.ClientRequestConstructorOptions =
+      mode === 'feed-primary'
+        ? { method: 'GET', url, redirect: 'follow', credentials: 'omit' }
+        : { method: 'GET', url, redirect: 'follow', session: session.defaultSession, credentials: 'include' };
+
+    const request = net.request(requestOptions);
+
+    if (mode === 'article') {
+      request.setHeader('User-Agent', BROWSER_USER_AGENT);
+      request.setHeader(
+        'Accept',
+        'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7'
+      );
+      request.setHeader('Upgrade-Insecure-Requests', '1');
+      request.setHeader('Connection', 'keep-alive');
+    } else if (mode === 'feed-browser-fallback') {
+      request.setHeader('User-Agent', BROWSER_USER_AGENT);
+      request.setHeader('Accept', FEED_ACCEPT_HEADER);
+      request.setHeader('Connection', 'keep-alive');
+    } else {
+      request.setHeader('User-Agent', FEED_USER_AGENT);
+      request.setHeader('Accept', FEED_ACCEPT_HEADER);
+    }
+
+    request.setHeader('Accept-Language', 'en-US,en;q=0.9');
+    request.setHeader('Accept-Encoding', 'gzip, deflate, br');
+
+    if (cookieHeader) request.setHeader('Cookie', cookieHeader);
+    if (options?.etag) request.setHeader('If-None-Match', options.etag);
+    if (options?.lastModified) request.setHeader('If-Modified-Since', options.lastModified);
+
+    let responseData = '';
+
+    request.on('response', (response) => {
+      if (response.statusCode === 304) {
+        const rawEtag = response.headers['etag'];
+        const rawLastMod = response.headers['last-modified'];
+        resolve({
+          success: true,
+          notModified: true,
+          status: 304,
+          statusCode: 304,
+          etag: (Array.isArray(rawEtag) ? rawEtag[0] : rawEtag) || options?.etag,
+          lastModified: (Array.isArray(rawLastMod) ? rawLastMod[0] : rawLastMod) || options?.lastModified,
+        });
+        return;
+      }
+
+      if (response.statusCode === 403 || response.statusCode === 503 || response.statusCode === 429) {
+        console.log(`Primary fetch blocked (${mode}): ${response.statusCode}`);
+        resolve({
+          success: false,
+          statusCode: response.statusCode,
+          error: `Status ${response.statusCode}`,
+          attemptFallback: !options?.skipPaywallCascade && !options?.isFeedRequest,
+        });
+        return;
+      }
+
+      if (response.statusCode !== 200) {
+        resolve({
+          success: false,
+          statusCode: response.statusCode,
+          error: `Failed to fetch: ${response.statusCode} ${response.statusMessage}`,
+        });
+        return;
+      }
+
+      const rawEtag = response.headers['etag'];
+      const rawLastMod = response.headers['last-modified'];
+      const etag = Array.isArray(rawEtag) ? rawEtag[0] : rawEtag;
+      const lastModified = Array.isArray(rawLastMod) ? rawLastMod[0] : rawLastMod;
+
+      response.on('data', (chunk) => {
+        responseData += chunk.toString();
+      });
+
+      response.on('end', () => {
+        resolve({ success: true, statusCode: 200, content: responseData, etag, lastModified });
+      });
+
+      response.on('error', (error: Error) => {
+        resolve({ success: false, error: error.message });
+      });
+    });
+
+    request.on('error', (error: Error) => {
+      resolve({ success: false, error: error.message });
+    });
+
+    request.end();
+  });
+}
+
+ipcMain.handle('fetch-url', async (_event, url: string, options?: FetchUrlOptions) => {
   try {
     console.log(`Fetching URL content: ${url}`);
 
-    // Get cookies from the default session for this URL
-    const cookies = await session.defaultSession.cookies.get({ url });
-    const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+    if (options?.isFeedRequest) {
+      const primaryResult = await performNetFetch(url, 'feed-primary', options);
+      if (primaryResult.notModified) {
+        return primaryResult;
+      }
 
-    const result: any = await new Promise((resolve) => {
-      const request = net.request({
-        method: 'GET',
-        url: url,
-        redirect: 'follow',
-        session: session.defaultSession
-      });
+      const needsFallback =
+        (!primaryResult.success &&
+          primaryResult.statusCode !== undefined &&
+          FEED_FALLBACK_STATUSES.has(primaryResult.statusCode)) ||
+        (primaryResult.success && isBotChallengeBody(primaryResult.content));
 
-      // Set browser-like headers
-      request.setHeader('User-Agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36');
-      request.setHeader('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7');
-      request.setHeader('Accept-Language', 'en-US,en;q=0.9');
-      request.setHeader('Accept-Encoding', 'gzip, deflate, br');
-      request.setHeader('Upgrade-Insecure-Requests', '1');
-      request.setHeader('Connection', 'keep-alive');
+      if (!needsFallback) {
+        return primaryResult;
+      }
 
-      if (cookieHeader) request.setHeader('Cookie', cookieHeader);
-      if (options?.etag) request.setHeader('If-None-Match', options.etag);
-      if (options?.lastModified) request.setHeader('If-Modified-Since', options.lastModified);
+      const fallbackResult = await performNetFetch(url, 'feed-browser-fallback', options);
+      if ((fallbackResult.success && !isBotChallengeBody(fallbackResult.content)) || fallbackResult.notModified) {
+        return fallbackResult;
+      }
+      return !primaryResult.success ? primaryResult : fallbackResult;
+    }
 
-      let responseData = '';
-
-      request.on('response', (response) => {
-        if (response.statusCode === 304) {
-          const rawEtag = response.headers['etag'];
-          const rawLastMod = response.headers['last-modified'];
-          resolve({
-            success: true,
-            notModified: true,
-            status: 304,
-            etag: (Array.isArray(rawEtag) ? rawEtag[0] : rawEtag) || options?.etag,
-            lastModified: (Array.isArray(rawLastMod) ? rawLastMod[0] : rawLastMod) || options?.lastModified,
-          });
-          return;
-        }
-
-        // If we get specific error codes that imply blocking, resolve with failure to trigger fallback
-        if (response.statusCode === 403 || response.statusCode === 503 || response.statusCode === 429) {
-          console.log(`Primary fetch blocked: ${response.statusCode}`);
-          resolve({ success: false, error: `Status ${response.statusCode}`, attemptFallback: !options?.skipPaywallCascade });
-          return;
-        }
-
-        if (response.statusCode !== 200) {
-          resolve({ success: false, error: `Failed to fetch: ${response.statusCode} ${response.statusMessage}` });
-          return;
-        }
-
-        const rawEtag = response.headers['etag'];
-        const rawLastMod = response.headers['last-modified'];
-        const etag = Array.isArray(rawEtag) ? rawEtag[0] : rawEtag;
-        const lastModified = Array.isArray(rawLastMod) ? rawLastMod[0] : rawLastMod;
-
-        response.on('data', (chunk) => {
-          responseData += chunk.toString();
-        });
-
-        response.on('end', () => {
-          resolve({ success: true, content: responseData, etag, lastModified });
-        });
-
-        response.on('error', (error: Error) => {
-          resolve({ success: false, error: error.message });
-        });
-      });
-
-      request.on('error', (error: Error) => {
-        resolve({ success: false, error: error.message });
-      });
-
-      request.end();
-    });
+    const result = await performNetFetch(url, 'article', options);
 
     if (result.notModified) {
       return result;
@@ -1405,9 +1495,7 @@ ipcMain.handle('fetch-url', async (_event, url: string, options?: { etag?: strin
 
     // If primary fetch failed with a blocking status, or if successful but content looks like a captcha/challenge
     if (!options?.skipPaywallCascade && (result.attemptFallback || (result.success && (
-      result.content.includes('cf-challenge') ||
-      result.content.includes('Just a moment...') ||
-      result.content.includes('security check') ||
+      isBotChallengeBody(result.content) ||
       result.content.length < 500 // Too short to be real article
     )))) {
       console.log('Detected blocking or challenge, initiating Paywall Bypass Cascade...');

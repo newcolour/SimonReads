@@ -54,7 +54,34 @@ interface RawFetchResponse {
     lastModified?: string;
 }
 
-async function fetchRawResponse(
+export const FEED_ACCEPT_HEADER =
+    'application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, application/feed+json;q=0.7, application/json;q=0.6, */*;q=0.5';
+export const FEED_USER_AGENT = 'SimonReads/5.0 (+https://github.com/newcolour/SimonReads)';
+export const BROWSER_USER_AGENT =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+const FEED_FALLBACK_STATUSES = new Set([401, 403, 406, 429, 503]);
+
+function isBotChallengeText(text: string): boolean {
+    const trimmed = text.trimStart();
+    if (
+        trimmed.startsWith('<?xml') ||
+        trimmed.startsWith('<rss') ||
+        trimmed.startsWith('<feed') ||
+        trimmed.startsWith('{') ||
+        trimmed.startsWith('[')
+    ) {
+        return false;
+    }
+    const head = trimmed.slice(0, 4096);
+    return (
+        head.includes('<title>Checking your browser...</title>') ||
+        head.includes('<title>Just a moment...</title>') ||
+        head.includes('cf-challenge') ||
+        head.includes('challenge-platform')
+    );
+}
+
+export async function fetchRawResponse(
     url: string,
     options?: { etag?: string; lastModified?: string; skipPaywallCascade?: boolean }
 ): Promise<RawFetchResponse> {
@@ -62,7 +89,8 @@ async function fetchRawResponse(
         const result = await (window as any).ipcRenderer.invoke('fetch-url', url, {
             etag: options?.etag,
             lastModified: options?.lastModified,
-            skipPaywallCascade: options?.skipPaywallCascade,
+            skipPaywallCascade: options?.skipPaywallCascade ?? true,
+            isFeedRequest: true,
         });
         if (result?.notModified) {
             return {
@@ -84,10 +112,28 @@ async function fetchRawResponse(
     }
 
     if (Capacitor.isNativePlatform()) {
-        const headers: Record<string, string> = {};
-        if (options?.etag) headers['If-None-Match'] = options.etag;
-        if (options?.lastModified) headers['If-Modified-Since'] = options.lastModified;
-        const response = await CapacitorHttp.get({ url, headers });
+        const buildHeaders = (userAgent: string): Record<string, string> => {
+            const headers: Record<string, string> = {
+                'User-Agent': userAgent,
+                Accept: FEED_ACCEPT_HEADER,
+                'Accept-Language': 'en-US,en;q=0.9',
+            };
+            if (options?.etag) headers['If-None-Match'] = options.etag;
+            if (options?.lastModified) headers['If-Modified-Since'] = options.lastModified;
+            return headers;
+        };
+
+        let response = await CapacitorHttp.get({ url, headers: buildHeaders(FEED_USER_AGENT) });
+        let bodyText = typeof response.data === 'string' ? response.data : JSON.stringify(response.data ?? '');
+
+        if (
+            FEED_FALLBACK_STATUSES.has(response.status) ||
+            (response.status < 400 && isBotChallengeText(bodyText))
+        ) {
+            response = await CapacitorHttp.get({ url, headers: buildHeaders(BROWSER_USER_AGENT) });
+            bodyText = typeof response.data === 'string' ? response.data : JSON.stringify(response.data ?? '');
+        }
+
         if (response.status === 304) {
             return {
                 text: '',
@@ -100,13 +146,15 @@ async function fetchRawResponse(
             throw new Error(`Failed to fetch: ${response.status}`);
         }
         return {
-            text: typeof response.data === 'string' ? response.data : JSON.stringify(response.data),
+            text: bodyText,
             etag: response.headers?.['etag'] || response.headers?.['ETag'],
             lastModified: response.headers?.['last-modified'] || response.headers?.['Last-Modified'],
         };
     }
 
-    const fetchHeaders: Record<string, string> = {};
+    const fetchHeaders: Record<string, string> = {
+        Accept: FEED_ACCEPT_HEADER,
+    };
     if (options?.etag) fetchHeaders['If-None-Match'] = options.etag;
     if (options?.lastModified) fetchHeaders['If-Modified-Since'] = options.lastModified;
     const response = await fetch(url, { headers: fetchHeaders });
@@ -327,7 +375,7 @@ export async function fetchFeedDetails(
         const rawResponse = await fetchRawResponse(targetUrl, {
             etag: options?.etag,
             lastModified: options?.lastModified,
-            skipPaywallCascade: options?.skipPaywallCascade,
+            skipPaywallCascade: options?.skipPaywallCascade ?? true,
         });
 
         if (rawResponse.notModified) {
@@ -718,7 +766,10 @@ export async function fetchFeedIcon(feedUrl: string): Promise<string | undefined
             let text = '';
             // Use ipcRenderer if available (in Electron) to bypass CORS
             if ((window as any).ipcRenderer) {
-                const result = await (window as any).ipcRenderer.invoke('fetch-url', feedUrl);
+                const result = await (window as any).ipcRenderer.invoke('fetch-url', feedUrl, {
+                    isFeedRequest: true,
+                    skipPaywallCascade: true,
+                });
                 text = (typeof result === 'string') ? result : result.content || '';
             } else {
                 const response = await fetch(feedUrl);
