@@ -141,7 +141,7 @@ const imageProxyCache = new Map<string, { dataUrl: string; sizeBytes: number }>(
 let imageProxyCacheBytes = 0;
 
 // Image proxy handler - fetches images with proper headers to bypass hotlink protection
-ipcMain.handle('proxy-image', async (_event, imageUrl: string) => {
+ipcMain.handle('proxy-image', async (_event, imageUrl: string, refererUrl?: string) => {
   try {
     const cached = imageProxyCache.get(imageUrl);
     if (cached) {
@@ -151,15 +151,47 @@ ipcMain.handle('proxy-image', async (_event, imageUrl: string) => {
       return { success: true, dataUrl: cached.dataUrl };
     }
 
-    // Extract the origin from the image URL to use as referer
+    // Derive Referer: prefer provided article origin, then NYT origin for nyt.com CDNs, else image origin
     const urlObj = new URL(imageUrl);
-    const referer = `${urlObj.protocol}//${urlObj.hostname}/`;
+    let referer = `${urlObj.protocol}//${urlObj.hostname}/`;
+    if (refererUrl) {
+      try {
+        const refObj = new URL(refererUrl);
+        if (refObj.protocol === 'http:' || refObj.protocol === 'https:') {
+          referer = `${refObj.protocol}//${refObj.hostname}/`;
+        }
+      } catch {
+        // Fallback below
+      }
+    } else if (urlObj.hostname.endsWith('nyt.com')) {
+      referer = 'https://www.nytimes.com/';
+    }
 
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
+      let settled = false;
+      const settle = (result: { success: boolean; dataUrl?: string; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        resolve(result);
+      };
+
       const request = net.request({
         url: imageUrl,
-        method: 'GET'
+        method: 'GET',
+        redirect: 'follow',
+        session: session.defaultSession,
+        credentials: 'include',
       });
+
+      const timeoutId = setTimeout(() => {
+        try {
+          request.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        settle({ success: false, error: 'Image proxy request timed out' });
+      }, 15000);
 
       request.setHeader('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
       request.setHeader('Referer', referer);
@@ -168,7 +200,28 @@ ipcMain.handle('proxy-image', async (_event, imageUrl: string) => {
       const chunks: Buffer[] = [];
 
       request.on('response', (response) => {
-        const contentType = response.headers['content-type'] as string || 'image/jpeg';
+        const statusCode = response.statusCode || 0;
+        if (statusCode < 200 || statusCode >= 300) {
+          response.on('data', () => {});
+          response.on('end', () => settle({ success: false, error: `HTTP ${statusCode}` }));
+          response.on('error', () => settle({ success: false, error: `HTTP ${statusCode}` }));
+          return;
+        }
+
+        const rawContentType = response.headers['content-type'];
+        const contentTypeHeader = (Array.isArray(rawContentType) ? rawContentType[0] : rawContentType) || 'image/jpeg';
+        const contentType = contentTypeHeader.split(';')[0].trim().toLowerCase() || 'image/jpeg';
+
+        if (
+          contentType === 'text/html' ||
+          contentType === 'text/plain' ||
+          contentType === 'application/json'
+        ) {
+          response.on('data', () => {});
+          response.on('end', () => settle({ success: false, error: `Invalid image content-type: ${contentType}` }));
+          response.on('error', () => settle({ success: false, error: `Invalid image content-type: ${contentType}` }));
+          return;
+        }
 
         response.on('data', (chunk) => {
           chunks.push(chunk);
@@ -176,6 +229,11 @@ ipcMain.handle('proxy-image', async (_event, imageUrl: string) => {
 
         response.on('end', () => {
           const buffer = Buffer.concat(chunks);
+          if (buffer.length === 0) {
+            settle({ success: false, error: 'Empty image response' });
+            return;
+          }
+
           const base64 = buffer.toString('base64');
           const dataUrl = `data:${contentType};base64,${base64}`;
           const sizeBytes = dataUrl.length;
@@ -196,16 +254,16 @@ ipcMain.handle('proxy-image', async (_event, imageUrl: string) => {
             }
           }
 
-          resolve({ success: true, dataUrl });
+          settle({ success: true, dataUrl });
         });
 
         response.on('error', (err: Error) => {
-          reject(err);
+          settle({ success: false, error: String(err) });
         });
       });
 
       request.on('error', (err: Error) => {
-        reject(err);
+        settle({ success: false, error: String(err) });
       });
 
       request.end();
@@ -1092,7 +1150,7 @@ async function fetchUrlViaWindow(url: string): Promise<{ success: boolean; conte
         fetchWin.destroy();
         fetchWin = null;
       }
-    }, 15000); // 15s timeout
+    }, 22000); // 22s timeout
 
     await fetchWin.loadURL(url, { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36' });
 
@@ -1105,14 +1163,27 @@ async function fetchUrlViaWindow(url: string): Promise<{ success: boolean; conte
 
     if (!fetchWin || fetchWin.isDestroyed()) throw new Error('Window destroyed/timeout');
 
-    // For NYT, scroll down to trigger lazy loading of images, then scroll back up
-    if (isNYT) {
+    // Incrementally scroll to trigger IntersectionObserver lazy loading for NYT or any page with lazy images
+    const hasLazyImages = isNYT || await fetchWin.webContents.executeJavaScript(`
+      Boolean(document.querySelector('[data-testid="lazyimage-container"], img[data-src], img[data-lazy-src], img[data-original], img[loading="lazy"]'))
+    `).catch(() => false);
+
+    if (hasLazyImages) {
       try {
         await fetchWin.webContents.executeJavaScript(`
-          window.scrollTo(0, document.body.scrollHeight / 2);
-          setTimeout(() => window.scrollTo(0, 0), 500);
+          (async () => {
+            const step = Math.max(500, Math.floor(window.innerHeight * 0.8));
+            const maxSteps = 12;
+            for (let i = 1; i <= maxSteps; i++) {
+              const targetY = Math.min(i * step, document.body.scrollHeight);
+              window.scrollTo(0, targetY);
+              await new Promise(r => setTimeout(r, 160));
+              if (targetY >= document.body.scrollHeight) break;
+            }
+            window.scrollTo(0, 0);
+            await new Promise(r => setTimeout(r, 400));
+          })();
         `);
-        await new Promise(r => setTimeout(r, 1000));
       } catch (e) {
         console.log('Scroll failed:', e);
       }
@@ -1120,27 +1191,51 @@ async function fetchUrlViaWindow(url: string): Promise<{ success: boolean; conte
 
     if (!fetchWin || fetchWin.isDestroyed()) throw new Error('Window destroyed/timeout');
 
-    // Get HTML - for NYT, also try to extract image URLs from lazy loading attributes
+    // Get HTML - promote lazy-loaded attributes only when current src is empty or a placeholder
     let content = await fetchWin.webContents.executeJavaScript(`
-      // Convert lazy-loaded images to regular images
-      document.querySelectorAll('img[data-src]').forEach(img => {
-        img.src = img.getAttribute('data-src');
-      });
-      document.querySelectorAll('img[data-lazy-src]').forEach(img => {
-        img.src = img.getAttribute('data-lazy-src');
-      });
-      // Also handle picture elements
-      document.querySelectorAll('picture source[srcset]').forEach(source => {
-        const img = source.parentElement.querySelector('img');
-        if (img && !img.src) {
-          const srcset = source.getAttribute('srcset');
-          if (srcset) {
-            const firstUrl = srcset.split(',')[0].trim().split(' ')[0];
-            img.src = firstUrl;
+      (function() {
+        const isPlaceholder = (src) => {
+          if (!src) return true;
+          const lower = src.toLowerCase();
+          return lower.length < 10 ||
+            lower.includes('placeholder') ||
+            lower.includes('spacer') ||
+            lower.includes('1x1') ||
+            lower.includes('pixel') ||
+            lower.includes('blank') ||
+            lower.includes('loading') ||
+            lower.includes('data:image/gif') ||
+            lower.includes('data:image/svg');
+        };
+
+        const lazyAttrs = ['data-src', 'data-lazy-src', 'data-original', 'data-lazy'];
+        document.querySelectorAll('img').forEach(img => {
+          const current = img.getAttribute('src') || '';
+          if (!isPlaceholder(current)) return;
+          for (const attr of lazyAttrs) {
+            const val = img.getAttribute(attr);
+            if (val && !isPlaceholder(val)) {
+              img.setAttribute('src', val);
+              break;
+            }
           }
-        }
-      });
-      document.documentElement.outerHTML;
+        });
+
+        document.querySelectorAll('picture source[srcset]').forEach(source => {
+          const img = source.parentElement && source.parentElement.querySelector('img');
+          if (img && isPlaceholder(img.getAttribute('src') || '')) {
+            const srcset = source.getAttribute('srcset');
+            if (srcset) {
+              const firstUrl = srcset.trim().split(/\\s+/)[0].replace(/,+$/, '');
+              if (firstUrl && !isPlaceholder(firstUrl)) {
+                img.setAttribute('src', firstUrl);
+              }
+            }
+          }
+        });
+
+        return document.documentElement.outerHTML;
+      })();
     `);
 
     clearTimeout(timeout);

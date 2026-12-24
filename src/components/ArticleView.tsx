@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, lazy, Suspense } from 'react';
+import { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 import { Loader, LogIn, X, Trash2, Globe, BookOpen, Brain, MessageCircle, Star, Volume2, Play, Pause, SkipBack, SkipForward, ArrowUp, Timer, Zap, Share2, Layers, Shield, Mic, Bug, ListPlus, Check } from 'lucide-react';
@@ -20,6 +20,12 @@ import { extractReaderSegmentsForTTS, isLeafProseElement, READER_PROSE_SELECTOR,
 import { cleanTextFast } from '../utils/textUtils';
 import { detectLanguageFromText, SUPPORTED_LANGUAGES } from '../utils/languageUtils';
 import { safeFetch } from '../utils/fetchUtils';
+import {
+    extractEmbeddedMedia,
+    normalizeReaderImages,
+    normalizeCaptionKey,
+    processReaderImagesHtml,
+} from '../utils/readerImageUtils';
 import { ReadingPositionService } from '../services/readingPositionService';
 import { ReadingStatsService } from '../services/readingStatsService';
 import RedditComments from './RedditComments';
@@ -737,11 +743,27 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                     const parser = new DOMParser();
                     const doc = parser.parseFromString(htmlContent, 'text/html');
 
+                    // Extract embedded media metadata (NYT __preloadedData, __NEXT_DATA__, JSON-LD)
+                    // BEFORE removing <script> tags
+                    const embeddedMedia = extractEmbeddedMedia(doc, article.link);
+
+                    // For NYT, capture the lead <figure> inside <header> BEFORE removing <header>
+                    let leadFigureHtml = '';
+                    if (article.link.includes('nytimes.com')) {
+                        const leadFigure = doc.querySelector(
+                            'article header figure, [data-testid="article-header"] figure, header figure[itemprop="associatedMedia"], [data-testid="lead-image"] figure'
+                        );
+                        if (leadFigure) {
+                            leadFigureHtml = leadFigure.outerHTML;
+                        }
+                    }
+
                     // Remove unwanted elements
                     doc.querySelectorAll('script, style, nav, header, footer, aside, iframe, .ad, .advertisement, .social-share, .newsletter-signup, .related-stories, .ad-wrap, .ad-config-wrap, .breadcrumbs, .tags, .categories, .kicker, .eyebrow, .bck-gn-media-news, .sticky-video, .bck-adv').forEach(el => el.remove());
 
                     // Aggressive text-based removal for specific junk
                     doc.querySelectorAll('div, span, p, h6, h5').forEach(el => {
+                        if (el.querySelector('img, picture, figure')) return;
                         const text = el.textContent?.trim().toLowerCase() || '';
                         if (
                             text === 'adv' ||
@@ -864,79 +886,67 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                             console.log(`[DEBUG] Image ${i}:`, match.substring(0, 200));
                         });
 
-                        // Proactively proxy NYT images (they block hotlinking)
-                        if (article.link.includes('nytimes.com') && ipcRenderer) {
-                            console.log('[NYT] Processing images...');
-                            const parser = new DOMParser();
-                            const tempDoc = parser.parseFromString(extractedContent, 'text/html');
+                        // Normalize lazy/picture/srcset/noscript/schema images for ALL articles
+                        const tempDoc = parser.parseFromString(extractedContent, 'text/html');
 
-                            // FIRST: Convert <picture> elements to <img> so we can proxy them
-                            tempDoc.querySelectorAll('picture').forEach(picture => {
-                                const source = picture.querySelector('source[srcset]');
-                                const img = picture.querySelector('img');
+                        // Prepend NYT lead figure if it wasn't already inside the extracted body
+                        if (leadFigureHtml) {
+                            const leadDoc = parser.parseFromString(leadFigureHtml, 'text/html');
+                            normalizeReaderImages(leadDoc, { baseUrl: article.link, embeddedMedia });
+                            const leadImg = leadDoc.querySelector('img[src]');
+                            const leadSrc = leadImg?.getAttribute('src') || '';
+                            const leadCapKey = normalizeCaptionKey(leadDoc.querySelector('figcaption')?.textContent || '');
 
-                                if (source) {
-                                    const srcset = source.getAttribute('srcset') || '';
-                                    const srcsetParts = srcset.split(',').map(s => s.trim());
-                                    let bestUrl = '';
-                                    let bestSize = 0;
+                            const alreadyHasLead =
+                                (leadSrc && Array.from(tempDoc.querySelectorAll('img')).some(img => img.getAttribute('src') === leadSrc)) ||
+                                (leadCapKey.length >= 12 && Array.from(tempDoc.querySelectorAll('figcaption')).some(
+                                    fc => normalizeCaptionKey(fc.textContent || '') === leadCapKey
+                                ));
 
-                                    for (const part of srcsetParts) {
-                                        const match = part.match(/^(.+?)\s+(\d+)(w|x)?$/);
-                                        if (match) {
-                                            const url = match[1];
-                                            const size = parseInt(match[2]);
-                                            if (size > bestSize || !bestUrl) {
-                                                bestSize = size;
-                                                bestUrl = url;
-                                            }
-                                        } else if (!bestUrl) {
-                                            bestUrl = part;
-                                        }
-                                    }
-
-                                    if (bestUrl) {
-                                        const newImg = tempDoc.createElement('img');
-                                        newImg.setAttribute('src', bestUrl);
-                                        if (img) {
-                                            newImg.setAttribute('alt', img.getAttribute('alt') || '');
-                                        }
-                                        picture.replaceWith(newImg);
-                                        console.log('[NYT] Converted picture to img:', bestUrl.substring(0, 60));
-                                    }
-                                }
-                            });
-
-                            // SECOND: Proxy all NYT images (now including the converted ones)
-                            const imgs = tempDoc.querySelectorAll('img');
-                            console.log('[NYT] Found', imgs.length, 'images to proxy');
-
-                            for (const img of Array.from(imgs)) {
-                                const src = img.getAttribute('src');
-                                if (src && src.includes('nyt.com') && !src.startsWith('data:')) {
-                                    try {
-                                        console.log('[NYT] Proxying image:', src.substring(0, 80));
-                                        const result = await ipcRenderer.invoke('proxy-image', src);
-                                        if (result.success && result.dataUrl) {
-                                            img.setAttribute('src', result.dataUrl);
-                                            console.log('[NYT] Successfully proxied image');
-                                        }
-                                    } catch (err) {
-                                        console.error('[NYT] Failed to proxy image:', err);
-                                    }
-                                }
+                            if (!alreadyHasLead && leadDoc.body.firstChild) {
+                                const firstBodyNode = tempDoc.body.firstChild;
+                                Array.from(leadDoc.body.childNodes).forEach(node => {
+                                    tempDoc.body.insertBefore(tempDoc.importNode(node, true), firstBodyNode);
+                                });
                             }
-
-                            // THIRD: Remove "Image" placeholder text elements
-                            tempDoc.querySelectorAll('span, div').forEach(el => {
-                                const text = el.textContent?.trim() || '';
-                                if (text === 'Image' || text === 'image') {
-                                    el.remove();
-                                }
-                            });
-
-                            extractedContent = tempDoc.body.innerHTML;
                         }
+
+                        normalizeReaderImages(tempDoc, { baseUrl: article.link, embeddedMedia });
+
+                        // Proactively proxy NYT images (they block hotlinking) with bounded concurrency
+                        if (article.link.includes('nytimes.com') && ipcRenderer) {
+                            const imgsToProxy = Array.from(tempDoc.querySelectorAll('img')).filter(img => {
+                                const src = img.getAttribute('src') || '';
+                                return (
+                                    (src.includes('nyt.com') || src.includes('nytimes.com')) &&
+                                    !src.startsWith('data:')
+                                );
+                            });
+                            console.log('[NYT] Found', imgsToProxy.length, 'images to proxy');
+
+                            const CONCURRENCY = 4;
+                            for (let i = 0; i < imgsToProxy.length; i += CONCURRENCY) {
+                                const batch = imgsToProxy.slice(i, i + CONCURRENCY);
+                                await Promise.all(
+                                    batch.map(async (img) => {
+                                        const src = img.getAttribute('src');
+                                        if (!src) return;
+                                        try {
+                                            const result = await ipcRenderer.invoke('proxy-image', src, article.link);
+                                            if (result.success && result.dataUrl) {
+                                                img.setAttribute('src', result.dataUrl);
+                                                img.removeAttribute('srcset');
+                                                img.removeAttribute('sizes');
+                                            }
+                                        } catch (err) {
+                                            console.error('[NYT] Failed to proxy image:', err);
+                                        }
+                                    })
+                                );
+                            }
+                        }
+
+                        extractedContent = tempDoc.body.innerHTML;
 
                         setFetchedContent(extractedContent);
                         if (extractedContent) {
@@ -967,16 +977,34 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
         }
     }, [article]);
 
+    // Use fetched content if available, otherwise fall back to hydrated body or article.content
+    const contentToDisplay = fetchedContent || effectiveArticleContent || '';
+
+    const processedContent = useMemo(
+        () => processReaderImagesHtml(contentToDisplay, { baseUrl: article?.link }),
+        [contentToDisplay, article?.link]
+    );
+
+    const sanitizedContent = useMemo(
+        () =>
+            processedContent
+                ? DOMPurify.sanitize(processedContent, {
+                    ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'u', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'a', 'img', 'blockquote', 'code', 'pre', 'div', 'span', 'figure', 'figcaption'],
+                    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'target', 'class', 'srcset', 'sizes'],
+                })
+                : '',
+        [processedContent]
+    );
+
     // Handle broken images by proxying through Electron (for hotlink-protected images)
     useEffect(() => {
         if (!isElectron()) return;
 
-        const handleImageError = async (e: Event) => {
-            const img = e.target as HTMLImageElement;
-            const originalSrc = img.getAttribute('data-original-src') || img.src;
+        const proxyBrokenImg = async (img: HTMLImageElement) => {
+            const originalSrc = img.getAttribute('data-original-src') || img.currentSrc || img.src;
 
-            // Skip if already processed or if it's a data URL
-            if (img.getAttribute('data-proxied') === 'true' || originalSrc.startsWith('data:')) {
+            // Skip if already processed or if it's empty / a data URL
+            if (!originalSrc || img.getAttribute('data-proxied') === 'true' || originalSrc.startsWith('data:')) {
                 return;
             }
 
@@ -988,8 +1016,10 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
                 const ipcRenderer = (window as any).ipcRenderer;
                 if (ipcRenderer) {
                     console.log('Proxying image:', originalSrc);
-                    const result = await ipcRenderer.invoke('proxy-image', originalSrc);
+                    const result = await ipcRenderer.invoke('proxy-image', originalSrc, article?.link);
                     if (result.success && result.dataUrl) {
+                        img.removeAttribute('srcset');
+                        img.removeAttribute('sizes');
                         img.src = result.dataUrl;
                     }
                 }
@@ -998,17 +1028,22 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
             }
         };
 
-        // Add error handlers to all images in the article
-        const articleEl = document.querySelector('.article-content');
-        if (articleEl) {
-            const images = articleEl.querySelectorAll('img');
-            images.forEach(img => {
-                if (!img.getAttribute('data-error-handler')) {
-                    img.setAttribute('data-error-handler', 'true');
-                    img.addEventListener('error', handleImageError);
-                }
-            });
-        }
+        const handleImageError = (e: Event) => {
+            proxyBrokenImg(e.target as HTMLImageElement);
+        };
+
+        // Add error handlers to all images in the article and featured image
+        const images = Array.from(document.querySelectorAll<HTMLImageElement>('.article-content img, .article-featured-image img'));
+        images.forEach(img => {
+            if (!img.getAttribute('data-error-handler')) {
+                img.setAttribute('data-error-handler', 'true');
+                img.addEventListener('error', handleImageError);
+            }
+            // Catch images that already failed before this effect ran
+            if (img.complete && img.naturalWidth === 0) {
+                proxyBrokenImg(img);
+            }
+        });
 
         const handleSwitchToBrowserEvent = () => {
             setViewMode('browser');
@@ -1018,16 +1053,11 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
 
         return () => {
             window.removeEventListener('switch-to-browser', handleSwitchToBrowserEvent);
-            // Cleanup
-            const articleEl = document.querySelector('.article-content');
-            if (articleEl) {
-                const images = articleEl.querySelectorAll('img');
-                images.forEach(img => {
-                    img.removeEventListener('error', handleImageError);
-                });
-            }
+            images.forEach(img => {
+                img.removeEventListener('error', handleImageError);
+            });
         };
-    }, [fetchedContent, effectiveArticleContent]);
+    }, [article?.id, article?.link, sanitizedContent]);
 
     const handleDebug = async () => {
         if (!article) return;
@@ -1269,238 +1299,10 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
         (settings.theme === 'system' && window.matchMedia &&
             window.matchMedia('(prefers-color-scheme: dark)').matches);
 
-    // Apply publication colors as inline styles
+    // Publication colors applied as inline styles
     const publicationStyle = publicationColors && settings.usePublicationColors
         ? applyPublicationColors(publicationColors, isDarkMode)
         : {};
-
-    // Use fetched content if available, otherwise fall back to hydrated body or article.content
-    const contentToDisplay = fetchedContent || effectiveArticleContent || '';
-
-    // Process lazy-loaded images: convert data-src to src before sanitization
-    const processLazyImages = (html: string): string => {
-        if (!html) return '';
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(html, 'text/html');
-
-        // Skip picture processing if content already has proxied images (data URLs)
-        // This prevents overwriting already-proxied NYT images
-        const hasProxiedImages = html.includes('data:image/');
-
-        // 1. Handle <picture> elements: extract best source or img and convert to standalone img
-        // Skip if we already have proxied images (NYT processing already done)
-        if (!hasProxiedImages) {
-            doc.querySelectorAll('picture').forEach(picture => {
-                // Get the img inside picture (fallback)
-                const img = picture.querySelector('img');
-                // Get the first source with srcset
-                const source = picture.querySelector('source[srcset]');
-
-                if (source) {
-                    const srcset = source.getAttribute('srcset') || '';
-                    // Parse srcset and get the largest/best image
-                    // Format: "url1 1x, url2 2x" or "url1 100w, url2 200w"
-                    const srcsetParts = srcset.split(',').map(s => s.trim());
-                    let bestUrl = '';
-                    let bestSize = 0;
-
-                    for (const part of srcsetParts) {
-                        const match = part.match(/^(.+?)\s+(\d+)(w|x)?$/);
-                        if (match) {
-                            const url = match[1];
-                            const size = parseInt(match[2]);
-                            if (size > bestSize || !bestUrl) {
-                                bestSize = size;
-                                bestUrl = url;
-                            }
-                        } else if (!bestUrl) {
-                            // No size descriptor, just use the URL
-                            bestUrl = part;
-                        }
-                    }
-
-                    if (bestUrl) {
-                        // Create a new img element to replace the picture
-                        const newImg = doc.createElement('img');
-                        newImg.setAttribute('src', bestUrl);
-                        if (img) {
-                            newImg.setAttribute('alt', img.getAttribute('alt') || '');
-                        }
-                        picture.replaceWith(newImg);
-                        console.log('[processLazyImages] Converted picture to img:', bestUrl.substring(0, 80));
-                    }
-                } else if (img && img.getAttribute('src')) {
-                    // No source, just unwrap the img from picture
-                    picture.replaceWith(img);
-                }
-            });
-        } // End hasProxiedImages check
-
-        // 2. Handle images with various data-* lazy loading attributes
-        doc.querySelectorAll('img').forEach(img => {
-            const currentSrc = img.getAttribute('src') || '';
-
-            // Check various lazy-loading attribute patterns
-            const lazySrcAttrs = [
-                'data-src', 'data-lazy-src', 'data-original', 'data-image',
-                'data-src-medium', 'data-src-large', 'data-full-src',
-                'data-hi-res-src', 'data-srcset'
-            ];
-
-            let newSrc = '';
-            for (const attr of lazySrcAttrs) {
-                const value = img.getAttribute(attr);
-                if (value && value.startsWith('http')) {
-                    newSrc = value;
-                    break;
-                }
-            }
-
-            // Check if current src is a placeholder or missing
-            const isPlaceholder = !currentSrc ||
-                currentSrc.length < 10 ||
-                currentSrc.includes('placeholder') ||
-                currentSrc.includes('image-placeholders') ||
-                currentSrc.includes('lazy') ||
-                currentSrc.includes('loading') ||
-                currentSrc.includes('blank') ||
-                currentSrc.includes('data:image/gif') ||
-                currentSrc.includes('data:image/svg') ||
-                currentSrc.includes('1x1') ||
-                currentSrc.includes('pixel');
-
-            if (newSrc && isPlaceholder) {
-                console.log('[processLazyImages] Converting data-src to src:', newSrc.substring(0, 80));
-                img.setAttribute('src', newSrc);
-            }
-
-            // Also check srcset if src is missing
-            if (isPlaceholder && !newSrc) {
-                const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset');
-                if (srcset) {
-                    // Parse srcset and get a good image
-                    const srcsetParts = srcset.split(',').map(s => s.trim());
-                    let bestUrl = '';
-                    let bestSize = 0;
-
-                    for (const part of srcsetParts) {
-                        const match = part.match(/^(.+?)\s+(\d+)(w|x)?$/);
-                        if (match) {
-                            const url = match[1];
-                            const size = parseInt(match[2]);
-                            if (size > bestSize || !bestUrl) {
-                                bestSize = size;
-                                bestUrl = url;
-                            }
-                        } else if (!bestUrl) {
-                            bestUrl = part;
-                        }
-                    }
-
-                    if (bestUrl) {
-                        console.log('[processLazyImages] Using srcset for src:', bestUrl.substring(0, 80));
-                        img.setAttribute('src', bestUrl);
-                    }
-                }
-            }
-        });
-
-        // 3. Handle noscript images (many sites put real images in noscript for SEO)
-        doc.querySelectorAll('noscript').forEach(noscript => {
-            const content = noscript.textContent || '';
-            const imgMatch = content.match(/<img[^>]+src=["']([^"']+)["'][^>]*>/i);
-            if (imgMatch) {
-                // Check if there's a placeholder img before this noscript
-                const prevSibling = noscript.previousElementSibling;
-                if (prevSibling?.tagName === 'IMG') {
-                    const prevSrc = prevSibling.getAttribute('src') || '';
-                    if (prevSrc.includes('placeholder') || prevSrc.includes('data:')) {
-                        // Replace placeholder with real image
-                        (prevSibling as HTMLImageElement).setAttribute('src', imgMatch[1]);
-                        console.log('[processLazyImages] Replaced placeholder from noscript:', imgMatch[1].substring(0, 80));
-                        noscript.remove();
-                    }
-                }
-            }
-        });
-
-        // 4. Remove promotional/navigation elements (VIDEO banners, etc.)
-        doc.querySelectorAll('img').forEach(img => {
-            const src = img.getAttribute('src') || '';
-            const alt = img.getAttribute('alt') || '';
-            // Remove VIDEO overlay icons and promotional banners
-            if (src.includes('video-overlay') ||
-                src.includes('icon-gn-video') ||
-                alt.toUpperCase() === 'VIDEO') {
-                const parent = img.parentElement;
-                if (parent) {
-                    parent.remove();
-                } else {
-                    img.remove();
-                }
-            }
-        });
-
-        // 5. Remove NYT-specific "Image" text labels/placeholders
-        // NYT shows "Image" as text when the actual image can't load
-        doc.querySelectorAll('span, div, p').forEach(el => {
-            const text = el.textContent?.trim() || '';
-            // Remove elements that just say "Image" (NYT placeholder)
-            if (text === 'Image' || text === 'image') {
-                // Check if this is likely an image label, not article content
-                // It should be short and possibly inside a figure
-                const parent = el.parentElement;
-                const isInFigure = parent?.tagName === 'FIGURE' ||
-                    parent?.parentElement?.tagName === 'FIGURE' ||
-                    parent?.classList.contains('image') ||
-                    el.classList.contains('visually-hidden') ||
-                    el.getAttribute('role') === 'img';
-                if (isInFigure || el.classList.length > 0) {
-                    console.log('[processLazyImages] Removing NYT "Image" placeholder');
-                    el.remove();
-                }
-            }
-        });
-
-        // 6. Handle NYT figure elements that might have role="img" but no actual img
-        doc.querySelectorAll('figure, [role="img"]').forEach(el => {
-            // Check if there's an actual img inside
-            const hasImg = el.querySelector('img[src]');
-            const hasValidImg = hasImg && hasImg.getAttribute('src')?.startsWith('http');
-
-            // If no valid image but has "Image" text, it's a broken placeholder
-            if (!hasValidImg) {
-                const textContent = el.textContent?.trim() || '';
-                if (textContent.startsWith('Image') && textContent.length < 20) {
-                    console.log('[processLazyImages] Removing broken NYT figure');
-                    el.remove();
-                }
-            }
-        });
-
-        // 7. Remove other promotional elements by text content
-        doc.querySelectorAll('h2, h3, h4, p, span').forEach(el => {
-            const text = el.textContent?.trim() || '';
-            if (text.length < 100) {
-                if (text === 'I migliori video scelti dal nostro canale' ||
-                    text === 'VIDEO' ||
-                    text === 'FC Inter 1908') {
-                    el.remove();
-                }
-            }
-        });
-
-        return doc.body.innerHTML;
-    };
-
-    const processedContent = processLazyImages(contentToDisplay);
-
-    const sanitizedContent = processedContent
-        ? DOMPurify.sanitize(processedContent, {
-            ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'u', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'a', 'img', 'blockquote', 'code', 'pre', 'div', 'span', 'figure', 'figcaption'],
-            ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'target', 'class', 'srcset', 'sizes'],
-        })
-        : '';
 
     const showTransientReadAloudError = (message: string) => {
         if (readAloudErrorTimerRef.current) {
