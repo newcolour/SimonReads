@@ -987,6 +987,9 @@ function App() {
             a.id === articleId ? { ...a, isRead: nextIsRead } : a
         );
         setArticles(updatedArticles);
+        if (selectedArticle?.id === articleId) {
+            setSelectedArticle(prev => (prev && prev.id === articleId ? { ...prev, isRead: nextIsRead } : prev));
+        }
         storage.markArticleRead({ ...target, isRead: nextIsRead }, nextIsRead, true).then(mergeReadStatesIntoRef);
     };
 
@@ -1000,6 +1003,9 @@ function App() {
             a.id === articleId ? { ...a, isSaved: nextIsSaved } : a
         );
         setArticles(updatedArticles);
+        if (selectedArticle?.id === articleId) {
+            setSelectedArticle(prev => (prev && prev.id === articleId ? { ...prev, isSaved: nextIsSaved } : prev));
+        }
         storage.toggleArticleSaved({ ...target, isSaved: nextIsSaved }, nextIsSaved).then(mergeReadStatesIntoRef);
     };
 
@@ -1324,6 +1330,7 @@ function App() {
                         settings={settings}
                         selectedArticle={selectedArticle}
                         onSelectArticle={(article) => handleSelectArticle(article, false)}
+                        onClearSelection={() => setSelectedArticle(null)}
                         onRefresh={handleRefresh}
                         onOpenSettings={() => openSettingsRef.current?.()}
                         onOpenDailyNewsreel={handleOpenDailyNewsreel}
@@ -1334,6 +1341,7 @@ function App() {
                         onDeleteArticle={(article) => handleDeleteArticle(article.id)}
                         onAddFeed={handleAddFeed}
                         onRemoveFeed={handleRemoveFeed}
+                        onUpdateFeed={handleUpdateFeed}
                         onRefreshFeed={handleRefreshSingleFeed}
                         isRefreshing={isRefreshing}
                         isNewsreelGenerating={isNewsreelGenerating}
@@ -1477,62 +1485,63 @@ function App() {
                             )}
                         </div>
                     </div>
-                    {showWelcomeTour && (
-                        <Suspense fallback={null}>
-                            <WelcomeTour onComplete={handleWelcomeTourComplete} onSelectFirstArticle={handleSelectFirstArticleForTour} />
-                        </Suspense>
-                    )}
-
-                    {/* Newsreel background generation toast notification */}
-                    {newsreelToast && (() => {
-                        const toastScopeState = getNewsreelState(toastFeedIdRef.current);
-                        return (
-                        <div
-                            className="newsreel-toast"
-                            onClick={() => {
-                                const targetFeedId = toastFeedIdRef.current;
-                                const targetState = getNewsreelState(targetFeedId);
-                                if (!targetState.isGenerating && targetState.summary) {
-                                    setDailyNewsreelFeedId(targetFeedId);
-                                    setShowDailyNewsreel(true);
-                                    setNewsreelToast(null);
-                                }
-                            }}
-                            style={{
-                                position: 'fixed',
-                                bottom: '20px',
-                                left: '50%',
-                                transform: 'translateX(-50%)',
-                                background: 'var(--accent-color, #007aff)',
-                                color: 'white',
-                                padding: '12px 24px',
-                                borderRadius: '8px',
-                                boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
-                                zIndex: 9999,
-                                cursor: toastScopeState.isGenerating ? 'default' : 'pointer',
-                                fontSize: '14px',
-                                fontWeight: 500,
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '8px'
-                            }}
-                        >
-                            {toastScopeState.isGenerating && (
-                                <span className="spinner" style={{
-                                    width: '16px',
-                                    height: '16px',
-                                    border: '2px solid rgba(255,255,255,0.3)',
-                                    borderTopColor: 'white',
-                                    borderRadius: '50%',
-                                    animation: 'spin 1s linear infinite'
-                                }} />
-                            )}
-                            {newsreelToast}
-                        </div>
-                        );
-                    })()}
                 </div>
             )}
+
+            {showWelcomeTour && (
+                <Suspense fallback={null}>
+                    <WelcomeTour onComplete={handleWelcomeTourComplete} onSelectFirstArticle={handleSelectFirstArticleForTour} />
+                </Suspense>
+            )}
+
+            {/* Newsreel background generation toast notification */}
+            {newsreelToast && (() => {
+                const toastScopeState = getNewsreelState(toastFeedIdRef.current);
+                return (
+                <div
+                    className="newsreel-toast"
+                    onClick={() => {
+                        const targetFeedId = toastFeedIdRef.current;
+                        const targetState = getNewsreelState(targetFeedId);
+                        if (!targetState.isGenerating && targetState.summary) {
+                            setDailyNewsreelFeedId(targetFeedId);
+                            setShowDailyNewsreel(true);
+                            setNewsreelToast(null);
+                        }
+                    }}
+                    style={{
+                        position: 'fixed',
+                        bottom: '20px',
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        background: 'var(--accent-color, #007aff)',
+                        color: 'white',
+                        padding: '12px 24px',
+                        borderRadius: '8px',
+                        boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
+                        zIndex: 9999,
+                        cursor: toastScopeState.isGenerating ? 'default' : 'pointer',
+                        fontSize: '14px',
+                        fontWeight: 500,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px'
+                    }}
+                >
+                    {toastScopeState.isGenerating && (
+                        <span className="spinner" style={{
+                            width: '16px',
+                            height: '16px',
+                            border: '2px solid rgba(255,255,255,0.3)',
+                            borderTopColor: 'white',
+                            borderRadius: '50%',
+                            animation: 'spin 1s linear infinite'
+                        }} />
+                    )}
+                    {newsreelToast}
+                </div>
+                );
+            })()}
 
             {/* Global Ask My Library AI Assistant */}
             {showAskLibrary && (

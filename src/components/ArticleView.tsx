@@ -281,22 +281,40 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
             setRedditVideo(null); // Reset Reddit video
 
             // Restore reading position if available
-            const contentContainer = document.querySelector('.article-view-content');
-            if (contentContainer) {
-                // First scroll to top
-                contentContainer.scrollTop = 0;
+            const embeddedHost = document.querySelector<HTMLElement>('.embedded-article-view');
+            const modernScroller = document.querySelector<HTMLElement>('.modern-content');
+            if (embeddedHost && modernScroller) {
+                if (modernScroller.scrollTop > embeddedHost.offsetTop) {
+                    modernScroller.scrollTo({ top: embeddedHost.offsetTop, behavior: 'auto' });
+                }
 
-                // Then restore saved position
                 ReadingPositionService.getPosition(article.id).then(pos => {
                     if (pos && pos.scrollPercent > 5) {
-                        const maxScroll = contentContainer.scrollHeight - contentContainer.clientHeight;
-                        const targetScroll = (pos.scrollPercent / 100) * maxScroll;
-                        // Small delay to let content render
+                        const maxScroll = Math.max(0, embeddedHost.scrollHeight - modernScroller.clientHeight);
+                        const targetScroll = embeddedHost.offsetTop + (pos.scrollPercent / 100) * maxScroll;
                         setTimeout(() => {
-                            contentContainer.scrollTo({ top: targetScroll, behavior: 'smooth' });
+                            modernScroller.scrollTo({ top: targetScroll, behavior: 'smooth' });
                         }, 100);
                     }
                 });
+            } else {
+                const contentContainer = document.querySelector('.article-view-content');
+                if (contentContainer) {
+                    // First scroll to top
+                    contentContainer.scrollTop = 0;
+
+                    // Then restore saved position
+                    ReadingPositionService.getPosition(article.id).then(pos => {
+                        if (pos && pos.scrollPercent > 5) {
+                            const maxScroll = contentContainer.scrollHeight - contentContainer.clientHeight;
+                            const targetScroll = (pos.scrollPercent / 100) * maxScroll;
+                            // Small delay to let content render
+                            setTimeout(() => {
+                                contentContainer.scrollTo({ top: targetScroll, behavior: 'smooth' });
+                            }, 100);
+                        }
+                    });
+                }
             }
         }
     }, [article?.id, article?.link, article?.feedId]);
@@ -325,8 +343,11 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
     useEffect(() => {
         if (!article) return;
 
-        const contentContainer = document.querySelector('.article-view-content');
-        if (!contentContainer) return;
+        const embeddedHost = document.querySelector<HTMLElement>('.embedded-article-view');
+        const modernScroller = document.querySelector<HTMLElement>('.modern-content');
+        const isEmbedded = Boolean(embeddedHost && modernScroller);
+        const scrollTarget = isEmbedded ? modernScroller : document.querySelector<HTMLElement>('.article-view-content');
+        if (!scrollTarget) return;
 
         const handleScroll = () => {
             // Clear existing timer
@@ -336,18 +357,24 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
 
             // Debounce save (500ms after scroll stops)
             savePositionTimer.current = setTimeout(() => {
-                const scrollTop = contentContainer.scrollTop;
-                const scrollHeight = contentContainer.scrollHeight - contentContainer.clientHeight;
-                const scrollPercent = scrollHeight > 0 ? (scrollTop / scrollHeight) * 100 : 0;
-
-                ReadingPositionService.savePosition(article.id, scrollPercent);
+                if (embeddedHost && modernScroller) {
+                    const scrollTop = Math.max(0, modernScroller.scrollTop - embeddedHost.offsetTop);
+                    const scrollHeight = Math.max(0, embeddedHost.scrollHeight - modernScroller.clientHeight);
+                    const scrollPercent = scrollHeight > 0 ? Math.min(100, (scrollTop / scrollHeight) * 100) : 0;
+                    ReadingPositionService.savePosition(article.id, scrollPercent);
+                } else {
+                    const scrollTop = scrollTarget.scrollTop;
+                    const scrollHeight = scrollTarget.scrollHeight - scrollTarget.clientHeight;
+                    const scrollPercent = scrollHeight > 0 ? (scrollTop / scrollHeight) * 100 : 0;
+                    ReadingPositionService.savePosition(article.id, scrollPercent);
+                }
             }, 500);
         };
 
-        contentContainer.addEventListener('scroll', handleScroll);
+        scrollTarget.addEventListener('scroll', handleScroll);
 
         return () => {
-            contentContainer.removeEventListener('scroll', handleScroll);
+            scrollTarget.removeEventListener('scroll', handleScroll);
             if (savePositionTimer.current) {
                 clearTimeout(savePositionTimer.current);
             }
