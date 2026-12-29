@@ -116,6 +116,8 @@ export interface AppSettings {
     readAloudLanguage: string;
     pdfSummaryLength?: SummaryLength;
     pdfSummaryDepth?: SummaryDepth;
+    askLibraryReportLength?: SummaryLength;
+    askLibraryReportDepth?: SummaryDepth;
     podcastStyle?: PodcastStyle;
     podcastLength?: SummaryLength;
     podcastTone?: SummaryTone;

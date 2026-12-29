@@ -52,6 +52,8 @@ interface ArticleViewProps {
     onDelete: (articleId: string) => void;
     onToggleSaved?: (articleId: string) => void;
     onSelectArticle?: (article: Article) => void;
+    onViewModeChange?: (mode: 'reader' | 'browser') => void;
+    onWebViewScrollFold?: (folded: boolean) => void;
 }
 
 const getPublicationStyle = (feedTitle: string, theme: string) => {
@@ -99,7 +101,7 @@ const getPublicationStyle = (feedTitle: string, theme: string) => {
     return style;
 };
 
-export default function ArticleView({ article, feed, feeds = [], settings, allArticles = [], onClose, onDelete, onToggleSaved, onSelectArticle }: ArticleViewProps) {
+export default function ArticleView({ article, feed, feeds = [], settings, allArticles = [], onClose, onDelete, onToggleSaved, onSelectArticle, onViewModeChange, onWebViewScrollFold }: ArticleViewProps) {
     const { addToQueue, queue, removeFromQueue } = useAudioQueue();
     const isAudioQueued = article?.enclosure ? queue.some(t => t.url === article.enclosure?.url) : false;
     const feedTitle = feed?.title || article?.feedTitle;
@@ -108,6 +110,9 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
 
 
     const [viewMode, setViewMode] = useState<'reader' | 'browser'>('reader');
+    useEffect(() => {
+        onViewModeChange?.(viewMode);
+    }, [viewMode, onViewModeChange]);
     const [summary, setSummary] = useState<string | null>(null);
     const [isSummarizing, setIsSummarizing] = useState(false);
     const [summaryError, setSummaryError] = useState<string | null>(null);
@@ -465,6 +470,82 @@ export default function ArticleView({ article, feed, feeds = [], settings, allAr
             Browser.open({ url: webviewUrl, presentationStyle: 'popover' });
         }
     }, [viewMode, webviewUrl]);
+
+    // Forward Electron <webview> scroll/wheel signals so Modern Layout can fold the article bar
+    useEffect(() => {
+        if (viewMode !== 'browser' || !isElectron() || !onWebViewScrollFold) return;
+        const webview = webviewRef.current;
+        if (!webview) return;
+
+        const scrollHookScript = `
+            (() => {
+                if (window.__simonReadsScrollHooked) return;
+                window.__simonReadsScrollHooked = true;
+                let lastState = 'top';
+                let lastEmitAt = 0;
+
+                const emit = (state) => {
+                    const now = Date.now();
+                    if (state === lastState) return;
+                    if (now - lastEmitAt < 300) return;
+                    lastState = state;
+                    lastEmitAt = now;
+                    console.debug('__SR_WV_SCROLL__:' + state);
+                };
+
+                const getY = (target) => {
+                    const docY = window.scrollY || document.documentElement.scrollTop || (document.body ? document.body.scrollTop : 0) || 0;
+                    if (docY > 0) return docY;
+                    if (target && target !== document && target !== window && typeof target.scrollTop === 'number') {
+                        return target.scrollTop;
+                    }
+                    return 0;
+                };
+
+                window.addEventListener('scroll', (e) => {
+                    const y = getY(e.target);
+                    if (y > 32) emit('folded');
+                    else if (y <= 4) emit('top');
+                }, { capture: true, passive: true });
+
+                window.addEventListener('wheel', (e) => {
+                    const y = getY(e.target);
+                    if (e.deltaY > 12 && lastState !== 'folded') emit('folded');
+                    else if (e.deltaY < -12 && y <= 2 && lastState !== 'top') emit('top');
+                }, { capture: true, passive: true });
+            })();
+        `;
+
+        const injectScrollHook = () => {
+            try {
+                const res = webview.executeJavaScript(scrollHookScript);
+                if (res && typeof res.catch === 'function') {
+                    res.catch(() => {});
+                }
+            } catch {
+                // Ignore transient errors before webview is ready
+            }
+        };
+
+        const handleConsoleMessage = (e: any) => {
+            const msg = e?.message;
+            if (msg === '__SR_WV_SCROLL__:folded') {
+                onWebViewScrollFold(true);
+            } else if (msg === '__SR_WV_SCROLL__:top') {
+                onWebViewScrollFold(false);
+            }
+        };
+
+        webview.addEventListener('dom-ready', injectScrollHook);
+        webview.addEventListener('did-navigate-in-page', injectScrollHook);
+        webview.addEventListener('console-message', handleConsoleMessage);
+
+        return () => {
+            webview.removeEventListener('dom-ready', injectScrollHook);
+            webview.removeEventListener('did-navigate-in-page', injectScrollHook);
+            webview.removeEventListener('console-message', handleConsoleMessage);
+        };
+    }, [viewMode, webviewUrl, onWebViewScrollFold]);
 
     // Find related articles for Deep Diver personality
     useEffect(() => {

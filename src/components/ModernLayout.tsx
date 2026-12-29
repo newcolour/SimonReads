@@ -93,6 +93,7 @@ export default function ModernLayout({
     const [activeFeedId, setActiveFeedId] = useState<string | null>(null);
     const [articleFilter, setArticleFilter] = useState<'unread' | 'all'>('unread');
     const [stripCollapsed, setStripCollapsed] = useState(false);
+    const [articleViewMode, setArticleViewMode] = useState<'reader' | 'browser'>('reader');
     const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
     const [searchQuery, setSearchQuery] = useState('');
     const [showSearch, setShowSearch] = useState(false);
@@ -115,8 +116,27 @@ export default function ModernLayout({
     const sidebarRef = useRef<HTMLDivElement>(null);
     const carouselRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
+    const embeddedViewRef = useRef<HTMLDivElement>(null);
     const searchInputRef = useRef<HTMLInputElement>(null);
     const keyboardNavRef = useRef(false);
+
+    const handleArticleViewModeChange = useCallback((mode: 'reader' | 'browser') => {
+        setArticleViewMode(mode);
+    }, []);
+
+    const handleWebViewScrollFold = useCallback((folded: boolean) => {
+        const scroller = contentRef.current;
+        const embedded = embeddedViewRef.current;
+        if (!scroller || !embedded) return;
+
+        if (folded) {
+            if (embedded.offsetTop > 0 && scroller.scrollTop < embedded.offsetTop - 4) {
+                scroller.scrollTo({ top: embedded.offsetTop, behavior: 'smooth' });
+            }
+        } else if (scroller.scrollTop > 4) {
+            scroller.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+    }, []);
 
     const androidMode = isAndroid();
     const isFeedsGrid = activeSection === 'feeds' && !activeFeedId;
@@ -223,12 +243,16 @@ export default function ModernLayout({
     const hasMoreArticles = carouselPool.length > visibleCount;
 
     const featuredArticle = liveSelectedArticle || carouselArticles[0] || filteredArticles[0] || null;
+    const isBrowserViewActive = !isFeedsGrid && Boolean(featuredArticle) && articleViewMode === 'browser';
     const sectionUnreadCount = useMemo(
         () => filteredArticles.filter(a => !a.isRead).length,
         [filteredArticles]
     );
 
     const navigateSection = useCallback((section: 'home' | 'saved' | 'read' | 'feeds', feedId: string | null = null) => {
+        if (section === 'feeds' && !feedId) {
+            setArticleViewMode('reader');
+        }
         setActiveSection(section);
         setActiveFeedId(feedId);
         setMobileDrawerOpen(false);
@@ -1364,7 +1388,10 @@ export default function ModernLayout({
                             </section>
 
                             {featuredArticle ? (
-                                <div className="embedded-article-view">
+                                <div
+                                    ref={embeddedViewRef}
+                                    className={`embedded-article-view ${isBrowserViewActive ? 'browser-mode-host' : ''}`}
+                                >
                                     <ArticleView
                                         article={featuredArticle}
                                         feed={feedById.get(featuredArticle.feedId)}
@@ -1381,6 +1408,8 @@ export default function ModernLayout({
                                             if (article) onToggleSaved(article);
                                         }}
                                         onSelectArticle={onSelectArticle}
+                                        onViewModeChange={handleArticleViewModeChange}
+                                        onWebViewScrollFold={handleWebViewScrollFold}
                                     />
                                 </div>
                             ) : (

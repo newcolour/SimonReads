@@ -7,6 +7,7 @@ export interface LibraryQueryOptions {
     scope?: 'all' | 'saved' | 'unread';
     category?: string;
     feedId?: string;
+    excludedFeedIds?: string[];
     maxArticles?: number;
     feeds?: Feed[];
 }
@@ -121,9 +122,12 @@ export function searchLibraryArticles(
         scope = 'all',
         category,
         feedId,
+        excludedFeedIds = [],
         maxArticles = 8,
         feeds = []
     } = options;
+
+    const excludedFeedSet = excludedFeedIds.length > 0 ? new Set(excludedFeedIds) : null;
 
     // Map feeds to categories for accurate category filtering
     const feedCategoryMap = new Map<string, string>();
@@ -148,6 +152,7 @@ export function searchLibraryArticles(
 
             // Feed filter
             if (feedId && a.feedId !== feedId) return false;
+            if (excludedFeedSet && excludedFeedSet.has(a.feedId)) return false;
 
             // Category filter using feed map
             if (category && category !== 'all') {
@@ -539,33 +544,43 @@ async function callAI(
 }
 
 /**
- * Synthesize cross-source answer using user's configured AI provider (Global Library Search)
+ * Build explicit report length & depth guidance from Ask My Library preferences
  */
-export async function askLibraryAI(
+export function buildReportStyleGuidance(settings: AppSettings): string {
+    const length = settings.askLibraryReportLength || 'medium';
+    const depth = settings.askLibraryReportDepth || 'detailed';
+
+    const lengthInstruction =
+        length === 'short'
+            ? '- LENGTH (Short): Keep the report concise (~150-250 words), using crisp bullet highlights and 1-2 brief sections.'
+            : length === 'long'
+                ? '- LENGTH (Long): Write an extended, thorough report (~750-1200+ words) with a comprehensive multi-section breakdown.'
+                : '- LENGTH (Medium): Write a balanced, structured report (~350-550 words) with clear headings, key bullets, and an executive takeaway.';
+
+    const depthInstruction =
+        depth === 'brief'
+            ? '- DEPTH (Brief): Focus strictly on high-level executive takeaways; omit granular background and minor details.'
+            : depth === 'comprehensive'
+                ? '- DEPTH (Comprehensive): Deliver an exhaustive investigative analysis unpacking specific figures, quotes, timelines, root causes, differing perspectives, nuances, and strategic implications.'
+                : '- DEPTH (Detailed): Provide an analytical synthesis with key facts, concrete figures, relevant context, and cross-source comparisons.';
+
+    return `${lengthInstruction}\n${depthInstruction}`;
+}
+
+async function synthesizeLibraryReport(
     query: string,
-    articles: Article[],
-    settings: AppSettings,
-    options: LibraryQueryOptions = {}
+    retrieved: RetrievedArticle[],
+    settings: AppSettings
 ): Promise<LibraryAnswer> {
     const provider = settings.aiProvider || 'gemini';
     const targetLanguage = settings.summaryLanguage || 'Italian';
 
-    // Retrieve most relevant articles
-    const retrieved = searchLibraryArticles(articles, query, options);
+    const reindexed = retrieved.map((item, idx) => ({
+        ...item,
+        index: idx + 1
+    }));
 
-    if (retrieved.length === 0) {
-        return {
-            answer: `Nessun articolo corrispondente trovato nella tua libreria per "${query}". Prova a formulare la domanda in modo più ampio o controlla i filtri selezionati.`,
-            retrievedArticles: [],
-            query,
-            generatedAt: new Date().toISOString(),
-            provider,
-            isFollowUp: false
-        };
-    }
-
-    // Build context document with citation markers [1], [2], etc.
-    const contextEntries = retrieved.map(({ article, index }) => {
+    const contextEntries = reindexed.map(({ article, index }) => {
         const pubDateStr = article.pubDate ? new Date(article.pubDate).toLocaleDateString() : 'Unknown date';
         const sourceStr = article.feedTitle || article.creator || 'RSS Feed';
         const cleanContent = (article.content || article.contentSnippet || article.title || '')
@@ -589,9 +604,12 @@ USER QUESTION: "${query}"
 AVAILABLE ARTICLES FROM LIBRARY:
 ${contextEntries}
 
+REPORT LENGTH & DEPTH REQUIREMENTS:
+${buildReportStyleGuidance(settings)}
+
 CRITICAL RULES:
 1. NO GREETINGS OR PREAMBLE: Absolutely DO NOT include any greetings, self-introductions, polite pleasantries, or lead-in statements (e.g. NEVER say "Ciao!", "Sono SimonReads...", "Dalle fonti disponibili emerge...", "Ecco una sintesi...", "Certamente!"). Start DIRECTLY and IMMEDIATELY with the substantive answer or first Markdown section heading.
-2. Synthesize a comprehensive, authoritative, and well-structured answer in ${targetLanguage} (or match the language of the user question).
+2. Synthesize an authoritative and well-structured answer in ${targetLanguage} (or match the language of the user question).
 3. Use citation markers [1], [2], [3] whenever referencing information from a specific source (matching [Source 1], [Source 2], etc.).
 4. Format with clean Markdown (bold headings, bullet points, executive takeaway).
 5. Highlight agreements or differing perspectives between different sources when applicable.
@@ -608,12 +626,60 @@ CRITICAL RULES:
 
     return {
         answer: answerText,
-        retrievedArticles: retrieved,
+        retrievedArticles: reindexed,
         query,
         generatedAt: new Date().toISOString(),
         provider,
         isFollowUp: false
     };
+}
+
+/**
+ * Synthesize cross-source answer using user's configured AI provider (Global Library Search)
+ */
+export async function askLibraryAI(
+    query: string,
+    articles: Article[],
+    settings: AppSettings,
+    options: LibraryQueryOptions = {}
+): Promise<LibraryAnswer> {
+    const provider = settings.aiProvider || 'gemini';
+    const length = settings.askLibraryReportLength || 'medium';
+    const depth = settings.askLibraryReportDepth || 'detailed';
+    const defaultMax = length === 'long' || depth === 'comprehensive' ? 10 : 8;
+
+    // Retrieve most relevant articles
+    const retrieved = searchLibraryArticles(articles, query, {
+        ...options,
+        maxArticles: options.maxArticles ?? defaultMax
+    });
+
+    if (retrieved.length === 0) {
+        return {
+            answer: `Nessun articolo corrispondente trovato nella tua libreria per "${query}". Prova a formulare la domanda in modo più ampio o controlla i filtri selezionati.`,
+            retrievedArticles: [],
+            query,
+            generatedAt: new Date().toISOString(),
+            provider,
+            isFollowUp: false
+        };
+    }
+
+    return synthesizeLibraryReport(query, retrieved, settings);
+}
+
+/**
+ * Regenerate a focused global library report using only the user's kept sources
+ */
+export async function regenerateLibraryReportAI(
+    query: string,
+    keptArticles: RetrievedArticle[],
+    settings: AppSettings
+): Promise<LibraryAnswer> {
+    if (keptArticles.length === 0) {
+        throw new Error('Nessuna fonte rimanente per rigenerare il report.');
+    }
+    return synthesizeLibraryReport(query, keptArticles, settings);
 }
 
 /**
@@ -676,9 +742,12 @@ ${articlesBlock}
 USER'S DEEP DIVE QUESTION:
 "${followUpQuery}"
 
+REPORT LENGTH & DEPTH REQUIREMENTS:
+${buildReportStyleGuidance(settings)}
+
 CRITICAL RULES & INVESTIGATIVE INSTRUCTIONS:
 1. NO GREETINGS OR PREAMBLE: Absolutely DO NOT include any greetings, self-introductions, polite pleasantries, or lead-in statements (e.g. NEVER say "Ciao!", "Sono SimonReads...", "Ecco un approfondimento...", "Certamente!"). Start DIRECTLY and IMMEDIATELY with the substantive analysis or first Markdown section heading.
-2. Provide an exhaustive, detailed, and penetrating analysis specifically addressing the user's follow-up request.
+2. Provide an analysis specifically addressing the user's follow-up request, honoring the report length and depth requirements above.
 3. Unpack key details: specific figures, data points, quotes, chronological sequence, causes, context, and implications described in the articles.
 4. Reference the sources clearly using citation markers [1], [2], etc.
 5. Structure your response with clean Markdown headings, bullet points, and actionable insights.
@@ -735,7 +804,6 @@ export async function onlineDeepDiveLibraryAI(
     settings: AppSettings
 ): Promise<LibraryAnswer> {
     const provider = settings.aiProvider || 'gemini';
-    const targetLanguage = settings.summaryLanguage || 'Italian';
     const {
         followUpQuery,
         targetArticles = [],
@@ -802,7 +870,47 @@ export async function onlineDeepDiveLibraryAI(
         };
     }
 
-    const webSourcesBlock = onlineSources.map(s => `[Web Source ${s.index}]
+    return synthesizeOnlineDeepDiveReport(
+        {
+            followUpQuery,
+            onlineSources,
+            newsTopic,
+            targetArticleTitle: targetArticle?.title,
+            previousAnswer,
+            conversationHistory
+        },
+        settings
+    );
+}
+
+async function synthesizeOnlineDeepDiveReport(
+    params: {
+        followUpQuery: string;
+        onlineSources: OnlineSource[];
+        newsTopic: string;
+        targetArticleTitle?: string;
+        previousAnswer?: string;
+        conversationHistory?: { role: 'user' | 'assistant'; text: string }[];
+    },
+    settings: AppSettings
+): Promise<LibraryAnswer> {
+    const provider = settings.aiProvider || 'gemini';
+    const targetLanguage = settings.summaryLanguage || 'Italian';
+    const {
+        followUpQuery,
+        onlineSources,
+        newsTopic,
+        targetArticleTitle,
+        previousAnswer,
+        conversationHistory
+    } = params;
+
+    const reindexedSources: OnlineSource[] = onlineSources.map((s, idx) => ({
+        ...s,
+        index: idx + 1
+    }));
+
+    const webSourcesBlock = reindexedSources.map(s => `[Web Source ${s.index}]
 Title: ${s.title}
 Domain: ${s.domain}
 URL: ${s.url}
@@ -818,7 +926,7 @@ Snippet: ${s.snippet}`).join('\n\n---\n\n');
 
     const prompt = `Conduct an in-depth ONLINE DEEP DIVE using real-time web search results to answer the user's specific inquiry.
 
-FOCUS NEWS TOPIC: "${targetArticle?.title || newsTopic}"
+FOCUS NEWS TOPIC: "${targetArticleTitle || newsTopic}"
 ${historyBlock}
 LIVE WEB SEARCH RESULTS:
 ${webSourcesBlock}
@@ -826,9 +934,12 @@ ${webSourcesBlock}
 USER'S ONLINE DEEP DIVE QUESTION:
 "${followUpQuery}"
 
+REPORT LENGTH & DEPTH REQUIREMENTS:
+${buildReportStyleGuidance(settings)}
+
 CRITICAL RULES & INVESTIGATION INSTRUCTIONS:
 1. NO GREETINGS OR PREAMBLE: Absolutely DO NOT include any greetings, self-introductions, polite pleasantries, or lead-in statements (e.g. NEVER say "Ciao!", "Sono SimonReads...", "Ecco quanto emerso dal web...", "Certamente!"). Start DIRECTLY and IMMEDIATELY with the substantive analysis or first Markdown section heading.
-2. Provide an exhaustive, detailed, and up-to-date analysis answering the user's follow-up request.
+2. Provide an up-to-date analysis answering the user's follow-up request, honoring the report length and depth requirements above.
 3. Unpack key details: specific figures, data points, quotes, chronological sequence, causes, context, and implications described in the online sources.
 4. Synthesize information from the live web sources above, connecting them with the original story context.
 5. Reference the online sources clearly using citation markers [1], [2], etc. matching [Web Source 1], [Web Source 2].
@@ -847,13 +958,43 @@ CRITICAL RULES & INVESTIGATION INSTRUCTIONS:
     return {
         answer: answerText,
         retrievedArticles: [],
-        onlineSources,
+        onlineSources: reindexedSources,
         query: followUpQuery,
         generatedAt: new Date().toISOString(),
         provider,
         isFollowUp: true,
         isOnline: true,
-        targetArticleTitle: targetArticle?.title
+        targetArticleTitle
     };
+}
+
+/**
+ * Regenerate a focused online deep dive report strictly from the user's kept web sources
+ */
+export async function regenerateOnlineDeepDiveAI(
+    options: {
+        followUpQuery: string;
+        keptSources: OnlineSource[];
+        targetArticleTitle?: string;
+        previousAnswer?: string;
+        conversationHistory?: { role: 'user' | 'assistant'; text: string }[];
+        initialQuery?: string;
+    },
+    settings: AppSettings
+): Promise<LibraryAnswer> {
+    if (options.keptSources.length === 0) {
+        throw new Error('Nessuna fonte web rimanente per rigenerare il report.');
+    }
+    return synthesizeOnlineDeepDiveReport(
+        {
+            followUpQuery: options.followUpQuery,
+            onlineSources: options.keptSources,
+            newsTopic: options.targetArticleTitle || options.initialQuery || options.followUpQuery,
+            targetArticleTitle: options.targetArticleTitle,
+            previousAnswer: options.previousAnswer,
+            conversationHistory: options.conversationHistory
+        },
+        settings
+    );
 }
 

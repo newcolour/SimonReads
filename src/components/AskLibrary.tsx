@@ -4,13 +4,16 @@ import remarkGfm from 'remark-gfm';
 import {
     Sparkles, X, Search, Clock, Bookmark, Filter, Copy, Check,
     ExternalLink, RefreshCw, AlertCircle, FileText, Target,
-    RotateCcw, Globe, CornerDownRight, Layers, Compass
+    RotateCcw, Globe, CornerDownRight, Layers, Compass,
+    Rss, ChevronDown, Plus, SlidersHorizontal
 } from 'lucide-react';
 import { Article, Feed, AppSettings } from '../types';
 import {
     askLibraryAI,
     deepDiveLibraryAI,
     onlineDeepDiveLibraryAI,
+    regenerateLibraryReportAI,
+    regenerateOnlineDeepDiveAI,
     RetrievedArticle,
     OnlineSource,
     LibraryQueryOptions
@@ -36,10 +39,25 @@ export interface ChatTurn {
     answer: string;
     retrievedArticles: RetrievedArticle[];
     onlineSources?: OnlineSource[];
+    excludedSourceIds?: string[];
+    excludedOnlineUrls?: string[];
+    isDirtySources?: boolean;
     targetTitle?: string;
     provider: string;
     timestamp: string;
 }
+
+const REPORT_LENGTH_LABELS: Record<string, string> = {
+    short: 'Breve',
+    medium: 'Medio',
+    long: 'Lungo'
+};
+
+const REPORT_DEPTH_LABELS: Record<string, string> = {
+    brief: 'Sintetico',
+    detailed: 'Dettagliato',
+    comprehensive: 'Completo'
+};
 
 const SUGGESTIONS = [
     "Quali sono gli sviluppi più importanti nei miei feed?",
@@ -59,6 +77,9 @@ export default function AskLibrary({
     const [timeRange, setTimeRange] = useState<'all' | 'last24h' | 'last7d' | 'last30d'>('all');
     const [scope, setScope] = useState<'all' | 'saved' | 'unread'>('all');
     const [selectedCategory, setSelectedCategory] = useState<string>('all');
+    const [excludedFeedIds, setExcludedFeedIds] = useState<Set<string>>(() => new Set());
+    const [showFeedFilter, setShowFeedFilter] = useState(false);
+    const [feedFilterSearch, setFeedFilterSearch] = useState('');
     
     // Conversation turns
     const [turns, setTurns] = useState<ChatTurn[]>([]);
@@ -66,17 +87,54 @@ export default function AskLibrary({
     const [selectedArticleId, setSelectedArticleId] = useState<string>('all');
     
     const [isLoading, setIsLoading] = useState(false);
+    const [regeneratingTurnId, setRegeneratingTurnId] = useState<string | null>(null);
     const [loadingMessage, setLoadingMessage] = useState('Scansione della libreria in corso...');
     const [error, setError] = useState<string | null>(null);
     const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
 
     const turnsEndRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLInputElement | null>(null);
+    const feedFilterRef = useRef<HTMLDivElement | null>(null);
 
     // Extract unique categories from feeds
     const categories = Array.from(
         new Set(feeds.map(f => f.category || 'Uncategorized'))
     ).filter(Boolean).sort();
+
+    // Feeds visible in the pre-search exclusion popover
+    const visibleFeedsForFilter = feeds
+        .filter(f => {
+            if (selectedCategory !== 'all' && (f.category || 'Uncategorized') !== selectedCategory) {
+                return false;
+            }
+            const q = feedFilterSearch.trim().toLowerCase();
+            if (q && !f.title.toLowerCase().includes(q) && !f.url.toLowerCase().includes(q)) {
+                return false;
+            }
+            return true;
+        })
+        .sort((a, b) => a.title.localeCompare(b.title));
+
+    const toggleFeedExcluded = (feedId: string) => {
+        setExcludedFeedIds(prev => {
+            const next = new Set(prev);
+            if (next.has(feedId)) next.delete(feedId);
+            else next.add(feedId);
+            return next;
+        });
+    };
+
+    // Close feed filter popover on click outside
+    useEffect(() => {
+        if (!showFeedFilter) return;
+        const handleClickOutside = (e: MouseEvent) => {
+            if (feedFilterRef.current && !feedFilterRef.current.contains(e.target as Node)) {
+                setShowFeedFilter(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+    }, [showFeedFilter]);
 
     // Auto-scroll to bottom on new turn or loading
     useEffect(() => {
@@ -88,9 +146,19 @@ export default function AskLibrary({
         inputRef.current?.focus();
     }, [activeMode]);
 
-    // Find the most recent turn that contained retrieved library articles for anchoring follow-ups
-    const lastTurnWithArticles = [...turns].reverse().find(t => t.retrievedArticles && t.retrievedArticles.length > 0);
-    const availableSources = lastTurnWithArticles?.retrievedArticles || [];
+    // Find the most recent turn with at least 1 non-excluded retrieved library article
+    const getActiveLibrarySources = (turn: ChatTurn): RetrievedArticle[] => {
+        const excluded = new Set(turn.excludedSourceIds || []);
+        return (turn.retrievedArticles || []).filter(item => !excluded.has(item.article.id));
+    };
+
+    const getActiveOnlineSources = (turn: ChatTurn): OnlineSource[] => {
+        const excluded = new Set(turn.excludedOnlineUrls || []);
+        return (turn.onlineSources || []).filter(item => !excluded.has(item.url));
+    };
+
+    const lastTurnWithArticles = [...turns].reverse().find(t => getActiveLibrarySources(t).length > 0);
+    const availableSources = lastTurnWithArticles ? getActiveLibrarySources(lastTurnWithArticles) : [];
     const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
 
     const handleSearch = async (forcedQuery?: string, forcedMode?: SearchMode) => {
@@ -191,6 +259,7 @@ export default function AskLibrary({
                     timeRange,
                     scope,
                     category: selectedCategory !== 'all' ? selectedCategory : undefined,
+                    excludedFeedIds: excludedFeedIds.size > 0 ? Array.from(excludedFeedIds) : undefined,
                     feeds
                 };
 
@@ -249,14 +318,180 @@ export default function AskLibrary({
         inputRef.current?.focus();
     };
 
+    const handleRemoveLibrarySource = (turnId: string, articleId: string) => {
+        setTurns(prev => prev.map(t => {
+            if (t.id !== turnId) return t;
+            const excluded = new Set(t.excludedSourceIds || []);
+            if (excluded.has(articleId)) return t;
+            excluded.add(articleId);
+            return {
+                ...t,
+                excludedSourceIds: Array.from(excluded),
+                isDirtySources: true
+            };
+        }));
+        if (selectedArticleId === articleId) {
+            setSelectedArticleId('all');
+        }
+    };
+
+    const handleRestoreLibrarySource = (turnId: string, articleId: string) => {
+        setTurns(prev => prev.map(t => {
+            if (t.id !== turnId) return t;
+            const nextExcluded = (t.excludedSourceIds || []).filter(id => id !== articleId);
+            return {
+                ...t,
+                excludedSourceIds: nextExcluded,
+                isDirtySources: true
+            };
+        }));
+    };
+
+    const handleRestoreAllLibrarySources = (turnId: string) => {
+        setTurns(prev => prev.map(t => {
+            if (t.id !== turnId) return t;
+            return {
+                ...t,
+                excludedSourceIds: [],
+                isDirtySources: true
+            };
+        }));
+    };
+
+    const handleRemoveOnlineSource = (turnId: string, url: string) => {
+        setTurns(prev => prev.map(t => {
+            if (t.id !== turnId) return t;
+            const excluded = new Set(t.excludedOnlineUrls || []);
+            if (excluded.has(url)) return t;
+            excluded.add(url);
+            return {
+                ...t,
+                excludedOnlineUrls: Array.from(excluded),
+                isDirtySources: true
+            };
+        }));
+    };
+
+    const handleRestoreOnlineSource = (turnId: string, url: string) => {
+        setTurns(prev => prev.map(t => {
+            if (t.id !== turnId) return t;
+            const nextExcluded = (t.excludedOnlineUrls || []).filter(u => u !== url);
+            return {
+                ...t,
+                excludedOnlineUrls: nextExcluded,
+                isDirtySources: true
+            };
+        }));
+    };
+
+    const handleRestoreAllOnlineSources = (turnId: string) => {
+        setTurns(prev => prev.map(t => {
+            if (t.id !== turnId) return t;
+            return {
+                ...t,
+                excludedOnlineUrls: [],
+                isDirtySources: true
+            };
+        }));
+    };
+
+    const handleRegenerateTurn = async (turnId: string) => {
+        const turnIdx = turns.findIndex(t => t.id === turnId);
+        if (turnIdx === -1) return;
+        const turn = turns[turnIdx];
+        const prevTurn = turnIdx > 0 ? turns[turnIdx - 1] : undefined;
+        const priorHistory = turns.slice(0, turnIdx).flatMap(t => [
+            { role: 'user' as const, text: t.query },
+            { role: 'assistant' as const, text: t.answer }
+        ]);
+
+        const activeLib = getActiveLibrarySources(turn);
+        const activeWeb = getActiveOnlineSources(turn);
+
+        if (turn.type === 'online_deep_dive' && activeWeb.length === 0) return;
+        if (turn.type !== 'online_deep_dive' && activeLib.length === 0) return;
+
+        setRegeneratingTurnId(turnId);
+        setError(null);
+
+        try {
+            let result;
+            if (turn.type === 'online_deep_dive') {
+                result = await regenerateOnlineDeepDiveAI(
+                    {
+                        followUpQuery: turn.query,
+                        keptSources: activeWeb,
+                        targetArticleTitle: turn.targetTitle,
+                        previousAnswer: prevTurn?.answer,
+                        conversationHistory: priorHistory,
+                        initialQuery: turns[0]?.query
+                    },
+                    settings
+                );
+            } else if (turn.type === 'deep_dive') {
+                result = await deepDiveLibraryAI(
+                    {
+                        followUpQuery: turn.query,
+                        targetArticles: activeLib.map(s => s.article),
+                        previousAnswer: prevTurn?.answer,
+                        conversationHistory: priorHistory
+                    },
+                    settings
+                );
+            } else {
+                result = await regenerateLibraryReportAI(turn.query, activeLib, settings);
+            }
+
+            const newTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            setTurns(prev => prev.map(t => {
+                if (t.id !== turnId) return t;
+                if (t.type === 'online_deep_dive') {
+                    const indexByUrl = new Map((result.onlineSources || []).map(s => [s.url, s.index]));
+                    const updatedSources = (t.onlineSources || []).map(s => ({
+                        ...s,
+                        index: indexByUrl.get(s.url) ?? s.index
+                    }));
+                    return {
+                        ...t,
+                        answer: result.answer,
+                        provider: result.provider,
+                        onlineSources: updatedSources,
+                        isDirtySources: false,
+                        timestamp: newTime
+                    };
+                }
+                const indexById = new Map((result.retrievedArticles || []).map(r => [r.article.id, r.index]));
+                const updatedArticles = (t.retrievedArticles || []).map(r => ({
+                    ...r,
+                    index: indexById.get(r.article.id) ?? r.index
+                }));
+                return {
+                    ...t,
+                    answer: result.answer,
+                    provider: result.provider,
+                    retrievedArticles: updatedArticles,
+                    isDirtySources: false,
+                    timestamp: newTime
+                };
+            }));
+        } catch (err: any) {
+            console.error('AskLibrary regenerate error:', err);
+            setError(err?.message || 'Rigenerazione fallita. Verifica la connessione di rete e le impostazioni dell\'API AI.');
+        } finally {
+            setRegeneratingTurnId(null);
+        }
+    };
+
     const handleCopy = async (turn: ChatTurn) => {
+        const activeWeb = getActiveOnlineSources(turn);
+        const activeLib = getActiveLibrarySources(turn);
         let text = `# ${turn.query}\n\n${turn.answer}\n\n## Fonti citate\n`;
-        if (turn.onlineSources && turn.onlineSources.length > 0) {
-            turn.onlineSources.forEach(s => {
+        if (turn.type === 'online_deep_dive' && activeWeb.length > 0) {
+            activeWeb.forEach(s => {
                 text += `[${s.index}] ${s.title} (${s.url}) — ${s.domain}\n`;
             });
         } else {
-            turn.retrievedArticles.forEach(item => {
+            activeLib.forEach(item => {
                 text += `[${item.index}] ${item.article.title} (${item.article.link})\n`;
             });
         }
@@ -267,6 +502,8 @@ export default function AskLibrary({
     };
 
     const handleExportMarkdown = (turn: ChatTurn) => {
+        const activeWeb = getActiveOnlineSources(turn);
+        const activeLib = getActiveLibrarySources(turn);
         const today = new Date().toISOString().split('T')[0];
         const typeLabel = turn.type === 'online_deep_dive'
             ? 'Approfondimento Online (Web)'
@@ -281,14 +518,14 @@ export default function AskLibrary({
         }
         md += `## Sintesi / Risposta\n\n${turn.answer}\n\n`;
 
-        if (turn.onlineSources && turn.onlineSources.length > 0) {
+        if (turn.type === 'online_deep_dive' && activeWeb.length > 0) {
             md += `## Fonti Web Citate\n\n`;
-            turn.onlineSources.forEach(s => {
+            activeWeb.forEach(s => {
                 md += `- **[${s.index}]** [${s.title}](${s.url}) — *${s.domain}*\n`;
             });
-        } else if (turn.retrievedArticles.length > 0) {
+        } else if (activeLib.length > 0) {
             md += `## Fonti Libreria Citate\n\n`;
-            turn.retrievedArticles.forEach(item => {
+            activeLib.forEach(item => {
                 const source = item.article.feedTitle || item.article.creator || 'RSS';
                 md += `- **[${item.index}]** [${item.article.title}](${item.article.link}) — *${source}*\n`;
             });
@@ -297,6 +534,9 @@ export default function AskLibrary({
         const blob = new Blob([md], { type: 'text/markdown;charset=utf-8;' });
         downloadFile(blob, `SimonReads_Research_${today}.md`, 'text/markdown');
     };
+
+    const currentLengthLabel = REPORT_LENGTH_LABELS[settings.askLibraryReportLength || 'medium'] || 'Medio';
+    const currentDepthLabel = REPORT_DEPTH_LABELS[settings.askLibraryReportDepth || 'detailed'] || 'Dettagliato';
 
     return (
         <div className="ask-library-overlay" onClick={onClose}>
@@ -372,6 +612,76 @@ export default function AskLibrary({
                                 </select>
                             </div>
                         )}
+
+                        {feeds.length > 0 && (
+                            <div className="feed-filter-wrapper" ref={feedFilterRef}>
+                                <button
+                                    type="button"
+                                    className={`feed-filter-trigger ${excludedFeedIds.size > 0 ? 'has-exclusions' : ''}`}
+                                    onClick={() => setShowFeedFilter(prev => !prev)}
+                                    disabled={isLoading}
+                                >
+                                    <Rss size={13} />
+                                    <span>
+                                        {excludedFeedIds.size > 0
+                                            ? `${excludedFeedIds.size} ${excludedFeedIds.size === 1 ? 'fonte esclusa' : 'fonti escluse'}`
+                                            : 'Tutte le fonti'}
+                                    </span>
+                                    <ChevronDown size={13} />
+                                </button>
+
+                                {showFeedFilter && (
+                                    <div className="feed-filter-popover">
+                                        <div className="feed-filter-popover-top">
+                                            <input
+                                                type="text"
+                                                className="feed-filter-search"
+                                                placeholder="Filtra fonti..."
+                                                value={feedFilterSearch}
+                                                onChange={e => setFeedFilterSearch(e.target.value)}
+                                                autoFocus
+                                            />
+                                            {excludedFeedIds.size > 0 && (
+                                                <button
+                                                    type="button"
+                                                    className="restore-all-btn"
+                                                    onClick={() => setExcludedFeedIds(new Set())}
+                                                >
+                                                    Ripristina
+                                                </button>
+                                            )}
+                                        </div>
+                                        <div className="feed-filter-list">
+                                            {visibleFeedsForFilter.length === 0 ? (
+                                                <div className="feed-filter-empty">Nessuna fonte trovata</div>
+                                            ) : (
+                                                visibleFeedsForFilter.map(feed => {
+                                                    const isIncluded = !excludedFeedIds.has(feed.id);
+                                                    return (
+                                                        <label key={feed.id} className="feed-filter-item">
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={isIncluded}
+                                                                onChange={() => toggleFeedExcluded(feed.id)}
+                                                            />
+                                                            <span className="feed-filter-name">{feed.title}</span>
+                                                        </label>
+                                                    );
+                                                })
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        <span
+                            className="report-pref-badge"
+                            title="Modificabile in Impostazioni → AI → Ask My Library Preferences"
+                        >
+                            <SlidersHorizontal size={12} />
+                            <span>{currentLengthLabel} • {currentDepthLabel}</span>
+                        </span>
                     </div>
                 )}
 
@@ -441,7 +751,7 @@ export default function AskLibrary({
                                     </div>
 
                                     {/* AI Response Card */}
-                                    <div className="turn-ai-card">
+                                    <div className={`turn-ai-card ${regeneratingTurnId === turn.id ? 'regenerating' : ''}`}>
                                         <div className="ai-meta-bar">
                                             <span className="provider-badge">
                                                 <Sparkles size={12} />
@@ -474,100 +784,232 @@ export default function AskLibrary({
                                         </div>
 
                                         {/* Web Sources for Online Deep Dive */}
-                                        {turn.onlineSources && turn.onlineSources.length > 0 && (
-                                            <div className="turn-sources-box online">
-                                                <div className="sources-header">
-                                                    <span>🌐 Fonti Web online ({turn.onlineSources.length})</span>
-                                                    <span className="sources-hint">Risultati verificati online • Clicca per aprire il link</span>
-                                                </div>
-                                                <div className="turn-sources-grid">
-                                                    {turn.onlineSources.map(source => (
-                                                        <div
-                                                            key={`${source.index}-${source.url}`}
-                                                            className="source-mini-card online-card"
-                                                            onClick={() => openExternalUrl(source.url)}
-                                                            title={`Apri ${source.url}`}
-                                                        >
-                                                            <div className="source-clickable-content">
-                                                                <span className="source-num online-num">[{source.index}]</span>
-                                                                <div className="source-texts">
-                                                                    <div className="source-title-row">
-                                                                        <h5 className="source-title">{source.title}</h5>
-                                                                        <ExternalLink size={13} className="ext-icon" />
-                                                                    </div>
-                                                                    <div className="source-sub">
-                                                                        <span className="online-domain-badge">{source.domain}</span>
-                                                                        {source.snippet && (
-                                                                            <span className="source-snippet-text"> • {source.snippet.slice(0, 95)}...</span>
-                                                                        )}
-                                                                    </div>
-                                                                </div>
-                                                            </div>
+                                        {turn.onlineSources && turn.onlineSources.length > 0 && (() => {
+                                            const activeWeb = getActiveOnlineSources(turn);
+                                            const excludedSet = new Set(turn.excludedOnlineUrls || []);
+                                            const excludedWeb = turn.onlineSources.filter(s => excludedSet.has(s.url));
+                                            const totalWeb = turn.onlineSources.length;
+                                            const isRegenThis = regeneratingTurnId === turn.id;
+                                            return (
+                                                <div className="turn-sources-box online">
+                                                    <div className="sources-header">
+                                                        <div className="sources-header-left">
+                                                            <span>
+                                                                🌐 Fonti Web online ({excludedWeb.length > 0 ? `${activeWeb.length}/${totalWeb}` : activeWeb.length})
+                                                            </span>
+                                                            <span className="sources-hint">Clicca per aprire o rimuovi per focalizzare il report</span>
                                                         </div>
-                                                    ))}
+                                                        {turn.isDirtySources && activeWeb.length > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                className="regenerate-report-btn"
+                                                                onClick={() => handleRegenerateTurn(turn.id)}
+                                                                disabled={isLoading || regeneratingTurnId !== null}
+                                                            >
+                                                                <RefreshCw size={13} className={isRegenThis ? 'spin-icon' : ''} />
+                                                                <span>{isRegenThis ? 'Rigenerazione...' : 'Rigenera report'}</span>
+                                                            </button>
+                                                        )}
+                                                    </div>
+
+                                                    {activeWeb.length === 0 ? (
+                                                        <div className="sources-empty-notice">
+                                                            Tutte le fonti web sono state rimosse. Ripristina almeno una fonte per rigenerare il report.
+                                                        </div>
+                                                    ) : (
+                                                        <div className="turn-sources-grid">
+                                                            {activeWeb.map(source => (
+                                                                <div
+                                                                    key={`${source.index}-${source.url}`}
+                                                                    className="source-mini-card online-card"
+                                                                    onClick={() => openExternalUrl(source.url)}
+                                                                    title={`Apri ${source.url}`}
+                                                                >
+                                                                    <div className="source-clickable-content">
+                                                                        <span className="source-num online-num">[{source.index}]</span>
+                                                                        <div className="source-texts">
+                                                                            <div className="source-title-row">
+                                                                                <h5 className="source-title">{source.title}</h5>
+                                                                                <ExternalLink size={13} className="ext-icon" />
+                                                                            </div>
+                                                                            <div className="source-sub">
+                                                                                <span className="online-domain-badge">{source.domain}</span>
+                                                                                {source.snippet && (
+                                                                                    <span className="source-snippet-text"> • {source.snippet.slice(0, 95)}...</span>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    </div>
+                                                                    <button
+                                                                        type="button"
+                                                                        className="source-remove-btn"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            handleRemoveOnlineSource(turn.id, source.url);
+                                                                        }}
+                                                                        title="Rimuovi fonte dal report"
+                                                                        aria-label="Rimuovi fonte dal report"
+                                                                    >
+                                                                        <X size={13} />
+                                                                    </button>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+
+                                                    {excludedWeb.length > 0 && (
+                                                        <div className="excluded-sources-bar">
+                                                            <span className="excluded-label">Escluse ({excludedWeb.length}):</span>
+                                                            {excludedWeb.map(source => (
+                                                                <button
+                                                                    key={source.url}
+                                                                    type="button"
+                                                                    className="excluded-source-chip"
+                                                                    onClick={() => handleRestoreOnlineSource(turn.id, source.url)}
+                                                                    title="Ripristina questa fonte"
+                                                                >
+                                                                    <Plus size={12} />
+                                                                    <span>{source.title.slice(0, 32)}{source.title.length > 32 ? '…' : ''}</span>
+                                                                </button>
+                                                            ))}
+                                                            <button
+                                                                type="button"
+                                                                className="restore-all-btn"
+                                                                onClick={() => handleRestoreAllOnlineSources(turn.id)}
+                                                            >
+                                                                Ripristina tutte
+                                                            </button>
+                                                        </div>
+                                                    )}
                                                 </div>
-                                            </div>
-                                        )}
+                                            );
+                                        })()}
 
                                         {/* Library Sources for Local Search / Local Deep Dive */}
-                                        {turn.retrievedArticles && turn.retrievedArticles.length > 0 && (
-                                            <div className="turn-sources-box">
-                                                <div className="sources-header">
-                                                    <span>📚 Fonti libreria collegate ({turn.retrievedArticles.length})</span>
-                                                    <span className="sources-hint">Clicca per aprire l'articolo o approfondisci in locale o sul Web</span>
-                                                </div>
-                                                <div className="turn-sources-grid">
-                                                    {turn.retrievedArticles.map(item => (
-                                                        <div
-                                                            key={item.article.id}
-                                                            className={`source-mini-card ${selectedArticleId === item.article.id ? 'active-target' : ''}`}
-                                                        >
-                                                            <div
-                                                                className="source-clickable-content"
-                                                                onClick={() => {
-                                                                    onSelectArticle(item.article);
-                                                                    onClose();
-                                                                }}
-                                                                title="Apri articolo completo"
+                                        {turn.retrievedArticles && turn.retrievedArticles.length > 0 && (() => {
+                                            const activeLib = getActiveLibrarySources(turn);
+                                            const excludedSet = new Set(turn.excludedSourceIds || []);
+                                            const excludedLib = turn.retrievedArticles.filter(item => excludedSet.has(item.article.id));
+                                            const totalLib = turn.retrievedArticles.length;
+                                            const isRegenThis = regeneratingTurnId === turn.id;
+                                            return (
+                                                <div className="turn-sources-box">
+                                                    <div className="sources-header">
+                                                        <div className="sources-header-left">
+                                                            <span>
+                                                                📚 Fonti libreria collegate ({excludedLib.length > 0 ? `${activeLib.length}/${totalLib}` : activeLib.length})
+                                                            </span>
+                                                            <span className="sources-hint">Clicca per aprire, approfondisci o rimuovi per focalizzare il report</span>
+                                                        </div>
+                                                        {turn.isDirtySources && activeLib.length > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                className="regenerate-report-btn"
+                                                                onClick={() => handleRegenerateTurn(turn.id)}
+                                                                disabled={isLoading || regeneratingTurnId !== null}
                                                             >
-                                                                <span className="source-num">[{item.index}]</span>
-                                                                <div className="source-texts">
-                                                                    <div className="source-title-row">
-                                                                        <h5 className="source-title">{item.article.title}</h5>
-                                                                        <ExternalLink size={13} className="ext-icon" />
+                                                                <RefreshCw size={13} className={isRegenThis ? 'spin-icon' : ''} />
+                                                                <span>{isRegenThis ? 'Rigenerazione...' : 'Rigenera report'}</span>
+                                                            </button>
+                                                        )}
+                                                    </div>
+
+                                                    {activeLib.length === 0 ? (
+                                                        <div className="sources-empty-notice">
+                                                            Tutte le fonti sono state rimosse. Ripristina almeno una fonte per rigenerare il report.
+                                                        </div>
+                                                    ) : (
+                                                        <div className="turn-sources-grid">
+                                                            {activeLib.map(item => (
+                                                                <div
+                                                                    key={item.article.id}
+                                                                    className={`source-mini-card ${selectedArticleId === item.article.id ? 'active-target' : ''}`}
+                                                                >
+                                                                    <div
+                                                                        className="source-clickable-content"
+                                                                        onClick={() => {
+                                                                            onSelectArticle(item.article);
+                                                                            onClose();
+                                                                        }}
+                                                                        title="Apri articolo completo"
+                                                                    >
+                                                                        <span className="source-num">[{item.index}]</span>
+                                                                        <div className="source-texts">
+                                                                            <div className="source-title-row">
+                                                                                <h5 className="source-title">{item.article.title}</h5>
+                                                                                <ExternalLink size={13} className="ext-icon" />
+                                                                            </div>
+                                                                            <div className="source-sub">
+                                                                                <span>{item.article.feedTitle || 'Feed RSS'}</span>
+                                                                                {item.article.pubDate && (
+                                                                                    <span> • {new Date(item.article.pubDate).toLocaleDateString()}</span>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
                                                                     </div>
-                                                                    <div className="source-sub">
-                                                                        <span>{item.article.feedTitle || 'Feed RSS'}</span>
-                                                                        {item.article.pubDate && (
-                                                                            <span> • {new Date(item.article.pubDate).toLocaleDateString()}</span>
-                                                                        )}
+
+                                                                    <div className="source-actions-group">
+                                                                        <button
+                                                                            className="source-deep-dive-btn"
+                                                                            onClick={() => handleQuickDeepDiveOnSource(item.article)}
+                                                                            title="Approfondisci questa notizia nella libreria"
+                                                                        >
+                                                                            <Target size={13} />
+                                                                            <span>Deep Dive</span>
+                                                                        </button>
+                                                                        <button
+                                                                            className="source-online-dive-btn"
+                                                                            onClick={() => handleQuickOnlineDeepDiveOnSource(item.article)}
+                                                                            title="Cerca un approfondimento online sul Web per questa notizia"
+                                                                        >
+                                                                            <Globe size={13} />
+                                                                            <span>Web Dive</span>
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            className="source-remove-btn"
+                                                                            onClick={(e) => {
+                                                                                e.stopPropagation();
+                                                                                handleRemoveLibrarySource(turn.id, item.article.id);
+                                                                            }}
+                                                                            title="Rimuovi fonte dal report"
+                                                                            aria-label="Rimuovi fonte dal report"
+                                                                        >
+                                                                            <X size={13} />
+                                                                        </button>
                                                                     </div>
                                                                 </div>
-                                                            </div>
-
-                                                            <div className="source-actions-group">
-                                                                <button
-                                                                    className="source-deep-dive-btn"
-                                                                    onClick={() => handleQuickDeepDiveOnSource(item.article)}
-                                                                    title="Approfondisci questa notizia nella libreria"
-                                                                >
-                                                                    <Target size={13} />
-                                                                    <span>Deep Dive</span>
-                                                                </button>
-                                                                <button
-                                                                    className="source-online-dive-btn"
-                                                                    onClick={() => handleQuickOnlineDeepDiveOnSource(item.article)}
-                                                                    title="Cerca un approfondimento online sul Web per questa notizia"
-                                                                >
-                                                                    <Globe size={13} />
-                                                                    <span>Web Dive</span>
-                                                                </button>
-                                                            </div>
+                                                            ))}
                                                         </div>
-                                                    ))}
+                                                    )}
+
+                                                    {excludedLib.length > 0 && (
+                                                        <div className="excluded-sources-bar">
+                                                            <span className="excluded-label">Escluse ({excludedLib.length}):</span>
+                                                            {excludedLib.map(item => (
+                                                                <button
+                                                                    key={item.article.id}
+                                                                    type="button"
+                                                                    className="excluded-source-chip"
+                                                                    onClick={() => handleRestoreLibrarySource(turn.id, item.article.id)}
+                                                                    title="Ripristina questa fonte"
+                                                                >
+                                                                    <Plus size={12} />
+                                                                    <span>{item.article.title.slice(0, 32)}{item.article.title.length > 32 ? '…' : ''}</span>
+                                                                </button>
+                                                            ))}
+                                                            <button
+                                                                type="button"
+                                                                className="restore-all-btn"
+                                                                onClick={() => handleRestoreAllLibrarySources(turn.id)}
+                                                            >
+                                                                Ripristina tutte
+                                                            </button>
+                                                        </div>
+                                                    )}
                                                 </div>
-                                            </div>
-                                        )}
+                                            );
+                                        })()}
                                     </div>
                                 </div>
                             ))}

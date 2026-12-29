@@ -1133,6 +1133,34 @@ export default function Toolbar({ onRefresh, isRefreshing, settings, onSettingsC
                             </div>
 
                             <div className="setting-divider"></div>
+                            <h3 style={{ fontSize: '14px', marginBottom: '12px', color: 'var(--text-primary)' }}>Ask My Library Preferences</h3>
+
+                            <div className="setting-group">
+                                <label>Report Length</label>
+                                <select
+                                    value={tempSettings.askLibraryReportLength || 'medium'}
+                                    onChange={e => setTempSettings({ ...tempSettings, askLibraryReportLength: e.target.value as any })}
+                                >
+                                    <option value="short">Short (Concise highlights)</option>
+                                    <option value="medium">Medium (Balanced report)</option>
+                                    <option value="long">Long (Extended report)</option>
+                                </select>
+                            </div>
+
+                            <div className="setting-group">
+                                <label>Report Depth</label>
+                                <select
+                                    value={tempSettings.askLibraryReportDepth || 'detailed'}
+                                    onChange={e => setTempSettings({ ...tempSettings, askLibraryReportDepth: e.target.value as any })}
+                                >
+                                    <option value="brief">Brief (High-level takeaways)</option>
+                                    <option value="detailed">Detailed (Key facts, figures &amp; context)</option>
+                                    <option value="comprehensive">Comprehensive (Exhaustive cross-source analysis)</option>
+                                </select>
+                                <p className="setting-hint">Controls the length and analytical depth of Ask My Library reports and deep dives</p>
+                            </div>
+
+                            <div className="setting-divider"></div>
                             <h3 style={{ fontSize: '14px', marginBottom: '12px', color: 'var(--text-primary)' }}>AI Podcast Preferences</h3>
 
                             <div className="setting-group">
