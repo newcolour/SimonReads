@@ -98,12 +98,25 @@ function App() {
     // Ref to hold the openSettings function from Toolbar
     const openSettingsRef = useRef<(() => void) | null>(null);
 
+    const openAskLibrary = useCallback(() => {
+        setShowAskLibrary(true);
+        setShowNewsreel(false);
+        setShowDailyNewsreel(false);
+        setMobileView('article');
+    }, []);
+
     // Global keyboard shortcut for Ask My Library (Cmd/Ctrl + Shift + K)
     useEffect(() => {
         const handleGlobalKeyDown = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === 'K' || e.key === 'k')) {
                 e.preventDefault();
-                setShowAskLibrary(prev => !prev);
+                setShowAskLibrary(prev => {
+                    if (prev) return false;
+                    setShowNewsreel(false);
+                    setShowDailyNewsreel(false);
+                    setMobileView('article');
+                    return true;
+                });
             }
         };
         window.addEventListener('keydown', handleGlobalKeyDown);
@@ -936,6 +949,7 @@ function App() {
             setSelectedArticleIds(new Set()); // Clear multi-selection
             setShowNewsreel(false); // Close newsreel when selecting single article
             setShowDailyNewsreel(false); // Close daily newsreel when selecting single article
+            setShowAskLibrary(false); // Close embedded Ask AI when selecting single article
             // On mobile, switch to article view
             setMobileView('article');
 
@@ -955,6 +969,7 @@ function App() {
 
     const handleOpenNewsreel = () => {
         if (selectedArticleIds.size > 0) {
+            setShowAskLibrary(false);
             setShowNewsreel(true);
             setSelectedArticle(null); // Clear single article view
         }
@@ -1199,6 +1214,7 @@ function App() {
         setDailyNewsreelFeedId(null);
 
         if (isNewsreelReady) {
+            setShowAskLibrary(false);
             setShowNewsreel(false);
             setMobileView('article');
             setShowDailyNewsreel(true);
@@ -1227,6 +1243,7 @@ function App() {
         }
 
         setDailyNewsreelFeedId(feedId);
+        setShowAskLibrary(false);
         setShowNewsreel(false);
         setMobileView('article');
         setShowDailyNewsreel(true);
@@ -1238,6 +1255,7 @@ function App() {
     };
 
     const handleArticleClick = (article: Article) => {
+        setShowAskLibrary(false);
         setShowDailyNewsreel(false);
         setShowNewsreel(false);
         setSelectedArticle(article);
@@ -1352,7 +1370,9 @@ function App() {
                         isNewsreelReady={isNewsreelReady}
                         newsreelProgress={newsreelProgress}
                         newsreelError={newsreelStatus.error}
-                        onOpenAskLibrary={() => setShowAskLibrary(true)}
+                        showAskLibrary={showAskLibrary}
+                        onOpenAskLibrary={openAskLibrary}
+                        onCloseAskLibrary={() => setShowAskLibrary(false)}
                         onOpenDriveMode={openDriveMode}
                     />
                     {showDailyNewsreel && (
@@ -1390,7 +1410,7 @@ function App() {
                         onShowTutorial={handleShowTutorial}
                         hideButtons={true}
                         setOpenSettingsRef={(fn) => { openSettingsRef.current = fn; }}
-                        onOpenAskLibrary={() => setShowAskLibrary(true)}
+                        onOpenAskLibrary={openAskLibrary}
                         onOpenDriveMode={openDriveMode}
                     />
                     <div className="app-content" data-mobile-view={mobileView}>
@@ -1415,7 +1435,7 @@ function App() {
                                 onOpenSettings={() => openSettingsRef.current?.()}
                                 onOpenDailyNewsreel={handleOpenDailyNewsreel}
                                 onOpenSourceDailyNewsreel={handleOpenSourceDailyNewsreel}
-                                onOpenAskLibrary={() => setShowAskLibrary(true)}
+                                onOpenAskLibrary={openAskLibrary}
                                 onOpenDriveMode={openDriveMode}
                             />
                         </div>
@@ -1446,8 +1466,27 @@ function App() {
                             className="resize-handle"
                             onMouseDown={() => setIsResizingArticleList(true)}
                         />
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                            {showDailyNewsreel ? (
+                        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                            {showAskLibrary ? (
+                                <Suspense fallback={null}>
+                                    <AskLibrary
+                                        articles={articles}
+                                        feeds={feeds}
+                                        settings={settings}
+                                        embedded={true}
+                                        onClose={() => {
+                                            setShowAskLibrary(false);
+                                            setMobileView('articles');
+                                        }}
+                                        onSelectArticle={(article) => {
+                                            handleSelectArticle(article);
+                                            setShowAskLibrary(false);
+                                        }}
+                                        onToggleSaved={handleToggleSaved}
+                                        onDeleteArticle={handleDeleteArticle}
+                                    />
+                                </Suspense>
+                            ) : showDailyNewsreel ? (
                                 <Suspense fallback={null}>
                                     <Newsreel
                                         articles={getDailyNewsreelArticles(dailyNewsreelFeedId)}
@@ -1546,22 +1585,6 @@ function App() {
                 </div>
                 );
             })()}
-
-            {/* Global Ask My Library AI Assistant */}
-            {showAskLibrary && (
-                <Suspense fallback={null}>
-                    <AskLibrary
-                        articles={articles}
-                        feeds={feeds}
-                        settings={settings}
-                        onClose={() => setShowAskLibrary(false)}
-                        onSelectArticle={(article) => {
-                            handleSelectArticle(article);
-                            setShowAskLibrary(false);
-                        }}
-                    />
-                </Suspense>
-            )}
         </>
     );
 }

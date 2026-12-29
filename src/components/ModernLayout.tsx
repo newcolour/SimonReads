@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDistanceToNow } from 'date-fns';
 import {
@@ -16,6 +16,8 @@ import ArticleView from './ArticleView';
 import { isAndroid } from '../utils/platform';
 import { cleanTextFast } from '../utils/textUtils';
 import './ModernLayout.css';
+
+const AskLibrary = lazy(() => import('./AskLibrary'));
 
 interface ModernLayoutProps {
     feeds: Feed[];
@@ -41,7 +43,9 @@ interface ModernLayoutProps {
     isNewsreelReady?: boolean;
     newsreelProgress?: string;
     newsreelError?: string | null;
+    showAskLibrary?: boolean;
     onOpenAskLibrary?: () => void;
+    onCloseAskLibrary?: () => void;
     onOpenDriveMode?: () => void;
 }
 
@@ -84,7 +88,9 @@ export default function ModernLayout({
     isNewsreelReady,
     newsreelProgress,
     newsreelError,
+    showAskLibrary,
     onOpenAskLibrary,
+    onCloseAskLibrary,
     onOpenDriveMode
 }: ModernLayoutProps) {
     const [sidebarExpanded, setSidebarExpanded] = useState(false);
@@ -253,12 +259,13 @@ export default function ModernLayout({
         if (section === 'feeds' && !feedId) {
             setArticleViewMode('reader');
         }
+        onCloseAskLibrary?.();
         setActiveSection(section);
         setActiveFeedId(feedId);
         setMobileDrawerOpen(false);
         onClearSelection?.();
         contentRef.current?.scrollTo({ top: 0, behavior: 'auto' });
-    }, [onClearSelection]);
+    }, [onClearSelection, onCloseAskLibrary]);
 
     // Reset pagination & carousel scroll when view/filter/search changes
     useEffect(() => {
@@ -397,7 +404,7 @@ export default function ModernLayout({
             }
 
             if (isEditable || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (isAddingFeed || showDiscovery || settingsFeed) return;
+            if (isAddingFeed || showDiscovery || settingsFeed || showAskLibrary) return;
 
             if (e.key === '/') {
                 e.preventDefault();
@@ -423,6 +430,7 @@ export default function ModernLayout({
         isAddingFeed,
         showDiscovery,
         settingsFeed,
+        showAskLibrary,
         mobileDrawerOpen,
         showSearch,
         searchQuery,
@@ -608,7 +616,7 @@ export default function ModernLayout({
                 <div className="android-topbar">
                     <div className="android-topbar-icons">
                         <button
-                            className={`android-icon ${activeSection === 'home' ? 'active' : ''}`}
+                            className={`android-icon ${!showAskLibrary && activeSection === 'home' ? 'active' : ''}`}
                             onClick={() => navigateSection('home')}
                             title="Home"
                         >
@@ -616,7 +624,7 @@ export default function ModernLayout({
                         </button>
 
                         <button
-                            className={`android-icon ${activeSection === 'saved' ? 'active' : ''}`}
+                            className={`android-icon ${!showAskLibrary && activeSection === 'saved' ? 'active' : ''}`}
                             onClick={() => navigateSection('saved')}
                             title="Saved"
                         >
@@ -624,7 +632,7 @@ export default function ModernLayout({
                         </button>
 
                         <button
-                            className={`android-icon ${isFeedsGrid ? 'active' : ''}`}
+                            className={`android-icon ${!showAskLibrary && isFeedsGrid ? 'active' : ''}`}
                             onClick={() => navigateSection('feeds', null)}
                             title="Feeds"
                         >
@@ -632,7 +640,7 @@ export default function ModernLayout({
                         </button>
 
                         <button
-                            className={`android-icon ${activeSection === 'read' ? 'active' : ''}`}
+                            className={`android-icon ${!showAskLibrary && activeSection === 'read' ? 'active' : ''}`}
                             onClick={() => navigateSection('read')}
                             title="Read"
                         >
@@ -688,7 +696,7 @@ export default function ModernLayout({
 
                         {onOpenAskLibrary && (
                             <button
-                                className="android-icon"
+                                className={`android-icon ${showAskLibrary ? 'active' : ''}`}
                                 onClick={onOpenAskLibrary}
                                 title="Ask AI Library"
                             >
@@ -745,7 +753,7 @@ export default function ModernLayout({
                         </div>
 
                         <button
-                            className={`sidebar-icon ${activeSection === 'home' ? 'active' : ''}`}
+                            className={`sidebar-icon ${!showAskLibrary && activeSection === 'home' ? 'active' : ''}`}
                             onClick={() => navigateSection('home')}
                             title="Home"
                         >
@@ -768,7 +776,7 @@ export default function ModernLayout({
                         </button>
 
                         <button
-                            className={`sidebar-icon ${activeSection === 'saved' ? 'active' : ''}`}
+                            className={`sidebar-icon ${!showAskLibrary && activeSection === 'saved' ? 'active' : ''}`}
                             onClick={() => navigateSection('saved')}
                             title="Saved Articles"
                         >
@@ -779,7 +787,7 @@ export default function ModernLayout({
                         </button>
 
                         <button
-                            className={`sidebar-icon ${activeSection === 'feeds' ? 'active' : ''}`}
+                            className={`sidebar-icon ${!showAskLibrary && activeSection === 'feeds' ? 'active' : ''}`}
                             onClick={() => navigateSection('feeds', null)}
                             title="Manage Feeds"
                         >
@@ -797,7 +805,7 @@ export default function ModernLayout({
                         </button>
 
                         <button
-                            className={`sidebar-icon ${activeSection === 'read' ? 'active' : ''}`}
+                            className={`sidebar-icon ${!showAskLibrary && activeSection === 'read' ? 'active' : ''}`}
                             onClick={() => navigateSection('read')}
                             title="Read Articles"
                         >
@@ -833,7 +841,7 @@ export default function ModernLayout({
 
                         {onOpenAskLibrary && (
                             <button
-                                className="sidebar-icon"
+                                className={`sidebar-icon ${showAskLibrary ? 'active' : ''}`}
                                 onClick={() => { setMobileDrawerOpen(false); onOpenAskLibrary(); }}
                                 title="Ask My Library (Cmd+Shift+K)"
                             >
@@ -923,6 +931,32 @@ export default function ModernLayout({
                 {/* macOS hiddenInset titlebar drag strip */}
                 {!androidMode && <div className="modern-titlebar-drag" />}
 
+                {showAskLibrary ? (
+                    <div className="modern-ask-host">
+                        <Suspense fallback={null}>
+                            <AskLibrary
+                                articles={articles}
+                                feeds={feeds}
+                                settings={settings}
+                                embedded={true}
+                                onClose={() => onCloseAskLibrary?.()}
+                                onSelectArticle={(article) => {
+                                    onSelectArticle(article);
+                                    onCloseAskLibrary?.();
+                                }}
+                                onToggleSaved={(id) => {
+                                    const a = articles.find(x => x.id === id);
+                                    if (a) onToggleSaved(a);
+                                }}
+                                onDeleteArticle={(id) => {
+                                    const a = articles.find(x => x.id === id);
+                                    if (a) onDeleteArticle(a);
+                                }}
+                                onOpenMobileMenu={!androidMode ? () => setMobileDrawerOpen(true) : undefined}
+                            />
+                        </Suspense>
+                    </div>
+                ) : (
                 <div className="modern-content" ref={contentRef}>
                     {/* Newsreel Error Banner */}
                     {newsreelError && (
@@ -1097,41 +1131,45 @@ export default function ModernLayout({
                                     {filteredFeeds.map(feed => {
                                         const unreadCount = unreadByFeed.get(feed.id) || 0;
                                         const iconFailed = failedIcons.has(feed.id);
+                                        const feedDisplayTitle = cleanTextFast(feed.title) || feed.title;
                                         return (
                                             <div
                                                 key={feed.id}
                                                 className="modern-feed-card"
                                                 onClick={() => navigateSection('feeds', feed.id)}
                                             >
-                                                <div className="modern-feed-icon">
-                                                    {feed.icon && !iconFailed ? (
-                                                        <img
-                                                            src={feed.icon}
-                                                            alt=""
-                                                            onError={() => markIconFailed(feed.id)}
-                                                        />
-                                                    ) : (
-                                                        <Newspaper size={22} />
-                                                    )}
-                                                </div>
-                                                <div className="modern-feed-details">
-                                                    <h3>{cleanTextFast(feed.title) || feed.title}</h3>
-                                                    <div className="modern-feed-meta">
-                                                        {unreadCount > 0 ? (
-                                                            <span className="modern-feed-unread">{unreadCount} unread</span>
+                                                <div className="modern-feed-card-top">
+                                                    <div className="modern-feed-icon">
+                                                        {feed.icon && !iconFailed ? (
+                                                            <img
+                                                                src={feed.icon}
+                                                                alt=""
+                                                                onError={() => markIconFailed(feed.id)}
+                                                            />
                                                         ) : (
-                                                            <span>All read</span>
+                                                            <Newspaper size={22} />
                                                         )}
-                                                        {feed.category && (
-                                                            <span className="modern-feed-category">{feed.category}</span>
-                                                        )}
+                                                    </div>
+                                                    <div className="modern-feed-details">
+                                                        <h3 title={feedDisplayTitle}>{feedDisplayTitle}</h3>
+                                                        <div className="modern-feed-meta">
+                                                            {unreadCount > 0 ? (
+                                                                <span className="modern-feed-unread">{unreadCount} unread</span>
+                                                            ) : (
+                                                                <span>All read</span>
+                                                            )}
+                                                            {feed.category && (
+                                                                <span className="modern-feed-category">{feed.category}</span>
+                                                            )}
+                                                        </div>
                                                     </div>
                                                 </div>
                                                 <div className="modern-feed-actions">
                                                     {onOpenSourceDailyNewsreel && (
                                                         <button
                                                             className="modern-feed-action-btn"
-                                                            title="Daily Newsreel for this source"
+                                                            data-tooltip="Daily Newsreel"
+                                                            aria-label="Daily Newsreel"
                                                             onClick={(e) => {
                                                                 e.stopPropagation();
                                                                 onOpenSourceDailyNewsreel(feed.id);
@@ -1143,7 +1181,8 @@ export default function ModernLayout({
                                                     {unreadCount > 0 && (
                                                         <button
                                                             className="modern-feed-action-btn"
-                                                            title="Mark All Read"
+                                                            data-tooltip="Mark All Read"
+                                                            aria-label="Mark All Read"
                                                             onClick={(e) => {
                                                                 e.stopPropagation();
                                                                 onMarkFeedAsRead(feed.id);
@@ -1154,7 +1193,8 @@ export default function ModernLayout({
                                                     )}
                                                     <button
                                                         className="modern-feed-action-btn"
-                                                        title="Refresh Feed"
+                                                        data-tooltip="Refresh Feed"
+                                                        aria-label="Refresh Feed"
                                                         onClick={(e) => {
                                                             e.stopPropagation();
                                                             onRefreshFeed(feed.id);
@@ -1165,7 +1205,8 @@ export default function ModernLayout({
                                                     {onUpdateFeed && (
                                                         <button
                                                             className="modern-feed-action-btn"
-                                                            title="Feed Settings"
+                                                            data-tooltip="Feed Settings"
+                                                            aria-label="Feed Settings"
                                                             onClick={(e) => {
                                                                 e.stopPropagation();
                                                                 setSettingsFeed(feed);
@@ -1176,7 +1217,8 @@ export default function ModernLayout({
                                                     )}
                                                     <button
                                                         className="modern-feed-action-btn delete"
-                                                        title="Unsubscribe"
+                                                        data-tooltip="Unsubscribe"
+                                                        aria-label="Unsubscribe"
                                                         onClick={(e) => {
                                                             e.stopPropagation();
                                                             if (confirm(`Are you sure you want to unsubscribe from ${feed.title}?`)) {
@@ -1425,6 +1467,7 @@ export default function ModernLayout({
                         </>
                     )}
                 </div>
+                )}
             </div>
 
             {showDiscovery && (
